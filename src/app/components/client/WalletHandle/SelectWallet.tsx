@@ -3,13 +3,15 @@ import styles from "../../../../features/canary/canary.module.css";
 import { useStoreWallet } from "../../Wallet/walletContext";
 import { useFrontendProvider } from "../provider/providerContext";
 import { useEffect, useState } from "react";
-import { walletV6, validateAndParseAddress, constants as SNconstants, WalletAccountV6 } from "starknet";
-import { WALLET_API } from "@starknet-io/types-js";
+import { walletV6, validateAndParseAddress, WalletAccountV6 } from "starknet";
 import { myFrontendProviders } from "@/utils/constants";
 import { createStore, type Store } from "@starknet-io/get-starknet-discovery";
 import type {
   WalletWithStarknetFeatures,
 } from '@starknet-io/get-starknet-wallet-standard/features';
+import { StandardDisconnect } from "@starknet-io/get-starknet-wallet-standard/features";
+import { providerIndexForChain, walletChangeSnapshot } from "@/features/wallet/session";
+import { supportsWalletApi } from "@/features/wallet/strk20";
 
 
 // Normalize wallet identifiers so starknetkit's connector id / SWO name
@@ -20,23 +22,18 @@ function normalizeId(s: string): string {
 }
 
 export default function SelectWallet({ variant = "ctaBig" }: { variant?: "nav" | "ctaBig" }) {
-
-  const setMyWallet = useStoreWallet(state => state.setMyStarknetWalletObject);
-
-  const setMyWalletAccount = useStoreWallet(state => state.setMyWalletAccount);
-  const myFrontendProviderIndex = useFrontendProvider(state => state.currentFrontendProviderIndex);
+  const selectedWallet = useStoreWallet(state => state.StarknetWalletObject);
+  const myWalletAccount = useStoreWallet(state => state.myWalletAccount);
+  const walletApiList = useStoreWallet(state => state.walletApiList);
+  const chain = useStoreWallet(state => state.chain);
   const { setCurrentFrontendProviderIndex } = useFrontendProvider(state => state);
 
   const isConnected = useStoreWallet(state => state.isConnected);
-  const setConnected = useStoreWallet(state => state.setConnected);
   const address = useStoreWallet(state => state.address);
 
-  const setWalletApi = useStoreWallet(state => state.setWalletApiList);
   const setConnectionError = useStoreWallet(state => state.setConnectionError);
+  const setWalletSession = useStoreWallet(state => state.setWalletSession);
   const resetWallet = useStoreWallet(state => state.resetWallet);
-
-  const setChain = useStoreWallet(state => state.setChain);
-  const setAddressAccount = useStoreWallet(state => state.setAddressAccount);
 
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string>("");
@@ -61,31 +58,97 @@ export default function SelectWallet({ variant = "ctaBig" }: { variant?: "nav" |
     return !id.includes("metamask") && !id.includes("braavos");
   });
 
-  // Unchanged connection flow: takes the wallet-standard wallet and populates
-  // the zustand store with a WalletAccountV6 + account/chain/permissions.
+  useEffect(() => {
+    if (!selectedWallet || !myWalletAccount) return;
+    let active = true;
+    let synchronizing = false;
+
+    const unsubscribe = myWalletAccount.onChange((change) => {
+      const snapshot = walletChangeSnapshot(change);
+      if (snapshot === undefined || synchronizing) return;
+      if (snapshot === null) {
+        resetWallet();
+        return;
+      }
+      synchronizing = true;
+      void (async () => {
+        try {
+          const providerIndex = providerIndexForChain(snapshot.chain) ?? 2;
+          const account = await WalletAccountV6.connectSilent(
+            myFrontendProviders[providerIndex],
+            selectedWallet,
+          );
+          if (!active) {
+            account.unsubscribeChange();
+            return;
+          }
+          if (!account.address) throw new Error("The wallet no longer exposes an authorized account.");
+          setCurrentFrontendProviderIndex(providerIndex);
+          setWalletSession({
+            wallet: selectedWallet,
+            account,
+            address: validateAndParseAddress(snapshot.address),
+            chain: snapshot.chain,
+            walletApiList,
+          });
+        } catch (eventError) {
+          if (!active) return;
+          resetWallet();
+          setConnectionError(eventError instanceof Error ? eventError.message : "Wallet session changed unexpectedly.");
+        } finally {
+          synchronizing = false;
+        }
+      })();
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+      myWalletAccount.unsubscribeChange();
+    };
+  }, [
+    myWalletAccount,
+    resetWallet,
+    selectedWallet,
+    setConnectionError,
+    setCurrentFrontendProviderIndex,
+    setWalletSession,
+    walletApiList,
+  ]);
+
+  async function readWalletApiVersions(wallet: WalletWithStarknetFeatures): Promise<string[]> {
+    try {
+      return (await walletV6.supportedWalletApi(wallet)).map(String);
+    } catch {
+      try {
+        return (await walletV6.supportedSpecs(wallet)).map(String);
+      } catch {
+        return [];
+      }
+    }
+  }
+
+  // Connect through WalletAccountV6 so standard:connect primes wallet events and
+  // every subsequent STRK20 call reaches the selected browser extension.
   async function handleSelectedWallet(selectedWallet: WalletWithStarknetFeatures) {
-    setMyWallet(selectedWallet);
-    const specs = await walletV6.supportedSpecs(selectedWallet);
-    setWalletApi(specs);
-    const result = await walletV6.requestAccounts(selectedWallet);
-    if (typeof (result) == "string") {
-      throw new Error("This wallet did not return a Wallet API account.");
-    }
-    if (!result.length) throw new Error("No Starknet account was authorized.");
-    if (Array.isArray(result)) {
-      const addr = validateAndParseAddress(result[0]);
-      setAddressAccount(addr);
-    }
-    const isConnectedWallet: boolean = await walletV6.getPermissions(selectedWallet).then((res: any) => (res as WALLET_API.Permission[]).includes(WALLET_API.Permission.ACCOUNTS));
-    setConnected(isConnectedWallet);
-    if (isConnectedWallet) {
-      const chainId = (await walletV6.requestChainId(selectedWallet)) as string;
-      setChain(chainId);
-      const providerIndex = chainId === SNconstants.StarknetChainId.SN_MAIN ? 0 : 2;
-      setCurrentFrontendProviderIndex(providerIndex);
-      const myWA = await WalletAccountV6.connect(myFrontendProviders[providerIndex], selectedWallet);
-      setMyWalletAccount(myWA);
-    }
+    const initialAccount = await WalletAccountV6.connect(myFrontendProviders[2], selectedWallet);
+    if (!initialAccount.address) throw new Error("No Starknet account was authorized.");
+    const chain = String(await walletV6.requestChainId(selectedWallet));
+    const providerIndex = providerIndexForChain(chain) ?? 2;
+    const account = providerIndex === 2
+      ? initialAccount
+      : await WalletAccountV6.connectSilent(myFrontendProviders[providerIndex], selectedWallet);
+    if (account !== initialAccount) initialAccount.unsubscribeChange();
+    if (!account.address) throw new Error("No Starknet account was authorized.");
+    const versions = await readWalletApiVersions(selectedWallet);
+    setCurrentFrontendProviderIndex(providerIndex);
+    setWalletSession({
+      wallet: selectedWallet,
+      account,
+      address: validateAndParseAddress(account.address),
+      chain,
+      walletApiList: versions,
+    });
   }
 
   // Open the wallet picker so the user can choose (Ready, Xverse, ...).
@@ -117,7 +180,30 @@ export default function SelectWallet({ variant = "ctaBig" }: { variant?: "nav" |
     }
   }
 
+  async function disconnectWallet() {
+    setError("");
+    let disconnectMessage = "";
+    try {
+      await selectedWallet?.features[StandardDisconnect].disconnect();
+    } catch (disconnectError) {
+      disconnectMessage = disconnectError instanceof Error
+        ? disconnectError.message
+        : "The wallet could not disconnect cleanly.";
+    } finally {
+      resetWallet();
+      if (disconnectMessage) setConnectionError(disconnectMessage);
+    }
+  }
+
   const shortAddr = address ? `${address.slice(0, 6)}…${address.slice(-4)}` : "";
+  const connectedProviderIndex = providerIndexForChain(chain);
+  const networkLabel = connectedProviderIndex === 0
+    ? "MAINNET"
+    : connectedProviderIndex === 2
+      ? "SEPOLIA"
+      : "UNSUPPORTED NETWORK";
+  const privacySupported = supportsWalletApi(walletApiList);
+  const apiLabel = walletApiList.length ? walletApiList.join(", ") : "UNAVAILABLE";
 
   const picker = pickerOpen ? (
     <div className={styles.modalOverlay} onClick={() => !connecting && setPickerOpen(false)}>
@@ -169,11 +255,16 @@ export default function SelectWallet({ variant = "ctaBig" }: { variant?: "nav" |
       return (
         <button
           className={styles.addrPill}
-          onClick={resetWallet}
+          onClick={() => void disconnectWallet()}
           title="Disconnect"
         >
           <span className={styles.addrDot} />
-          {shortAddr}
+          <span className={styles.addrIdentity}>
+            <span>{shortAddr}</span>
+            <span className={styles.addrMeta}>
+              {selectedWallet?.name ?? "Starknet wallet"} · {networkLabel} · {privacySupported ? `API ${apiLabel}` : "NO STRK20 API"}
+            </span>
+          </span>
           <span className={styles.addrDisconnect}>Disconnect</span>
         </button>
       );

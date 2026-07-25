@@ -20,6 +20,12 @@ When a required URL/address is absent or returns anything other than the expecte
 
 ## Evidence still pending
 
+### Observed wallet handshake — 25 July 2026
+
+- The installed Xverse browser extension connected through `WalletAccountV6` on Starknet Mainnet and returned Wallet API versions `0.7.2` and `0.10.3`; Canary displayed the masked account, network, and capability without reading a shielded balance.
+- The installed Keplr extension also connected through wallet-standard discovery, returned no STRK20-capable Wallet API version, displayed `NO STRK20 API`, and disconnected through `standard:disconnect`.
+- No STRK20 action, token spend, balance consent, or transaction was requested during this handshake check.
+
 The following values must remain pending until observed during manual acceptance:
 
 - Ready wallet/extension version: **PENDING**

@@ -29,6 +29,13 @@ export interface WalletState {
     setSelectedApiVersion: (version: string) => void,
     connectionError: string,
     setConnectionError: (message: string) => void,
+    setWalletSession: (session: {
+        wallet: WalletWithStarknetFeatures,
+        account: WalletAccountV6,
+        address: string,
+        chain: string,
+        walletApiList: string[],
+    }) => void,
     resetWallet: () => void,
 
 }
@@ -56,6 +63,15 @@ export const useStoreWallet = create<WalletState>()(set => ({
     setSelectedApiVersion: (selectedApiVersion: string) => { set(state => ({ selectedApiVersion })) },
     connectionError: "",
     setConnectionError: (connectionError: string) => set({ connectionError }),
+    setWalletSession: ({ wallet, account, address, chain, walletApiList }) => set({
+        StarknetWalletObject: wallet,
+        myWalletAccount: account,
+        address,
+        chain,
+        walletApiList,
+        isConnected: true,
+        connectionError: "",
+    }),
     resetWallet: () => set({
         StarknetWalletObject: undefined,
         address: "",

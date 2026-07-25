@@ -6,6 +6,7 @@ import {
   canaryCommitmentHelperAddress,
   myFrontendProviders,
 } from "@/utils/constants";
+import { providerIndexForChain } from "./session";
 
 export type WalletGateCode =
   | "not_connected"
@@ -62,12 +63,7 @@ export function walletGate(input: {
       message: "This wallet does not expose Wallet API 0.10 or newer with STRK20 actions.",
     };
   }
-  const providerIndex =
-    input.chain === snConstants.StarknetChainId.SN_MAIN
-      ? 0
-      : input.chain === snConstants.StarknetChainId.SN_SEPOLIA
-        ? 2
-        : undefined;
+  const providerIndex = providerIndexForChain(input.chain);
   if (providerIndex === undefined) {
     return {
       ready: false,

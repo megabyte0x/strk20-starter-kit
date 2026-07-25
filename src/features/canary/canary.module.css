@@ -1438,10 +1438,24 @@
 }
 
 .addrDot {
+  flex: 0 0 auto;
   width: 7px;
   height: 7px;
   background: #58a368;
   border-radius: 50%;
+}
+
+.addrIdentity {
+  display: grid;
+  gap: 3px;
+  text-align: left;
+}
+
+.addrMeta {
+  color: #aaa49a;
+  font-size: 8px;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
 }
 
 .addrDisconnect {
