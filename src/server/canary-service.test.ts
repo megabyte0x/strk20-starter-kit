@@ -153,6 +153,38 @@ test("release requires confirmation and becomes immutable immediately", async ()
   );
 });
 
+test("reader feed supports deterministic New ordering and a direct redacted post lookup", async () => {
+  const { repository, service, post } = await publishedFixture();
+  await repository.transaction((state) => {
+    state.posts.push({
+      id: "post-newer",
+      reportId: "report-newer",
+      organizationId: "org-1",
+      publicPackage: {
+        title: "Newer released report",
+        summary: "A newer public summary",
+        body: "A newer deliberately public body",
+        evidence: [],
+      },
+      publicPackageCid: "sha256-public-newer",
+      publishedAt: new Date(Date.parse(post.publishedAt) + 60_000).toISOString(),
+      confirmationKind: "chain",
+      payoutState: "open",
+    });
+  });
+
+  const newest = await service.listFeed("new");
+  assert.deepEqual(newest.map((entry) => entry.id), ["post-newer", post.id]);
+
+  const direct = await service.getPublicPost("post-newer");
+  assert.equal(direct.id, "post-newer");
+  assert.equal(direct.publicPackage.body, "A newer deliberately public body");
+  assert.equal("payoutDestination" in direct, false);
+  assert.equal("exactTipTotal" in direct, false);
+
+  await assert.rejects(service.getPublicPost("post-not-found"), expectDomainCode("NOT_FOUND"));
+});
+
 test("submission keeps encrypted digest separate from the signed canonical report hash", async () => {
   const { organization, service } = await fixture();
   const envelope: CiphertextEnvelope = {

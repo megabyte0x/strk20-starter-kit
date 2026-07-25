@@ -188,10 +188,12 @@ export const canaryApi = {
       method: "POST",
       body: JSON.stringify(payload),
     })),
-  feed: async () => {
-    const response = await request<{ posts: RawPost[] }>("/api/feed");
+  feed: async (sort: "hot" | "new" = "hot") => {
+    const response = await request<{ posts: RawPost[] }>(`/api/feed?sort=${sort}`);
     return { posts: response.posts.map(post) };
   },
+  post: async (postId: string) =>
+    post(await request<RawPost>(`/api/posts/${encodeURIComponent(postId)}`)),
   vote: async (postId: string, payload: Record<string, unknown>) =>
     post(await request<RawPost>(`/api/posts/${encodeURIComponent(postId)}/votes`, {
       method: "POST",

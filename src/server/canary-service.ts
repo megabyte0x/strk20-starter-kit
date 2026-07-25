@@ -59,6 +59,8 @@ interface ClaimTokenPayload {
   expiresAt: string;
 }
 
+export type FeedSort = "hot" | "new";
+
 function publicOrganization(organization: Organization): PublicOrganizationDto {
   return {
     id: organization.id,
@@ -299,16 +301,26 @@ export class CanaryService {
     });
   }
 
-  async listFeed(): Promise<PublicPostDto[]> {
+  async listFeed(sort: FeedSort = "hot"): Promise<PublicPostDto[]> {
     const state = await this.options.repository.read();
-    return state.posts
-      .map((post) => this.toPublicPost(post, state))
-      .sort(
-        (left, right) =>
-          right.hotScore - left.hotScore ||
-          right.publishedAt.localeCompare(left.publishedAt) ||
-          left.id.localeCompare(right.id),
+    const posts = state.posts.map((post) => this.toPublicPost(post, state));
+    return posts.sort((left, right) => {
+      if (sort === "new") {
+        return right.publishedAt.localeCompare(left.publishedAt) || left.id.localeCompare(right.id);
+      }
+      return (
+        right.hotScore - left.hotScore ||
+        right.publishedAt.localeCompare(left.publishedAt) ||
+        left.id.localeCompare(right.id)
       );
+    });
+  }
+
+  async getPublicPost(postId: string): Promise<PublicPostDto> {
+    const state = await this.options.repository.read();
+    const post = state.posts.find((candidate) => candidate.id === postId);
+    if (!post) throw notFound("Post");
+    return this.toPublicPost(post, state);
   }
 
   async vote(input: {

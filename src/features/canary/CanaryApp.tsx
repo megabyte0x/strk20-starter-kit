@@ -1,6 +1,8 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { num } from "starknet";
 import SelectWallet from "@/app/components/client/WalletHandle/SelectWallet";
 import { useStoreWallet } from "@/app/components/Wallet/walletContext";
@@ -55,22 +57,24 @@ import {
 } from "@/features/wallet/strk20";
 import styles from "./canary.module.css";
 
-const STEPS: { id: FlowStep; no: string; label: string; role: string }[] = [
-  { id: "inbox", no: "01", label: "Inbox", role: "Reporter" },
-  { id: "submit", no: "02", label: "Submit", role: "Reporter" },
-  { id: "receipt", no: "03", label: "Receipt", role: "Reporter" },
-  { id: "review", no: "04", label: "Review", role: "Organization" },
-  { id: "feed", no: "05", label: "Public feed", role: "Public" },
-  { id: "post", no: "06", label: "Disclosure", role: "Public" },
-  { id: "claim", no: "07", label: "Claim", role: "Reporter" },
-  { id: "payout", no: "08", label: "Payout", role: "Organization" },
-  { id: "complete", no: "09", label: "Complete", role: "Reporter" },
-];
-
 const DEMO_TOKEN = { symbol: "STRK", address: addrSTRK, decimals: 18 };
 const MAX_EVIDENCE_FILE_BYTES = 64 * 1024;
 const MAX_EVIDENCE_TOTAL_BYTES = 256 * 1024;
-const DEMO_BODY = `Internal climate-risk models were altered after the audit committee approved the quarterly disclosure. The attached review log records the original risk score, the edit, and the approval sequence.\n\nThe change lowered the published exposure estimate without changing the underlying source data.`;
+
+type ReaderSurface = "feed" | "post" | "submit" | "claim" | "desk";
+type SubmissionStage = "recipient" | "report" | "confirm" | "receipt";
+
+function surfaceForPath(pathname: string): ReaderSurface {
+  if (pathname === "/submit") return "submit";
+  if (pathname === "/claim") return "claim";
+  if (pathname === "/desk") return "desk";
+  if (pathname.startsWith("/post/")) return "post";
+  return "feed";
+}
+
+function stageStep(stage: SubmissionStage): FlowStep {
+  return stage === "recipient" ? "inbox" : stage === "receipt" ? "receipt" : "submit";
+}
 
 function nowIso() {
   return new Date().toISOString();
@@ -133,6 +137,18 @@ function claimStateFromError(error: unknown): "invalid" | "expired" | "consumed"
   return "invalid";
 }
 
+function submissionFailure(error: unknown): { outcome: "rejected" | "timed-out" | "failed"; message: string } {
+  const message = error instanceof Error ? error.message : "Encrypted submission failed.";
+  const normalized = message.toLowerCase();
+  if (normalized.includes("reject") || normalized.includes("denied")) {
+    return { outcome: "rejected", message: `Submission rejected. ${message}` };
+  }
+  if (normalized.includes("timeout") || normalized.includes("timed out")) {
+    return { outcome: "timed-out", message: `Submission timed out. ${message}` };
+  }
+  return { outcome: "failed", message };
+}
+
 function extractTokenBalance(raw: any, tokenAddress: string): bigint | undefined {
   const value = raw?.value ?? raw;
   if (!Array.isArray(value)) return undefined;
@@ -161,11 +177,11 @@ function Notice({ tone = "note", children }: { tone?: "note" | "danger" | "succe
   return <div className={`${styles.notice} ${styles[`notice_${tone}`]}`}>{children}</div>;
 }
 
-function SectionTitle({ kicker, title, deck }: { kicker: string; title: string; deck: string }) {
+function SectionTitle({ kicker, title, deck, focusTarget = false }: { kicker: string; title: string; deck: string; focusTarget?: boolean }) {
   return (
     <header className={styles.sectionHeader}>
       <div className={styles.kicker}>{kicker}</div>
-      <h1>{title}</h1>
+      <h1 id={focusTarget ? "submit-step-heading" : undefined} tabIndex={focusTarget ? -1 : undefined}>{title}</h1>
       <p>{deck}</p>
     </header>
   );
@@ -182,6 +198,15 @@ function StatusLine({ flow }: { flow: FlowTransition }) {
 }
 
 export default function CanaryApp() {
+  const pathname = usePathname();
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const surface = surfaceForPath(pathname);
+  const requestedFeedSort = searchParams.get("sort");
+  const feedSort = requestedFeedSort === "new" ? "new" : "hot";
+  const postPathId = surface === "post" ? pathname.slice("/post/".length) : "";
+  const claimPostId = surface === "claim" ? searchParams.get("post") ?? "" : "";
+  const requestedPostId = postPathId || claimPostId;
   const walletAccount = useStoreWallet((state) => state.myWalletAccount);
   const walletSpecs = useStoreWallet((state) => state.walletApiList);
   const walletChain = useStoreWallet((state) => state.chain);
@@ -191,11 +216,16 @@ export default function CanaryApp() {
   const [mode, setMode] = useState<"service" | "demo">("service");
   const [booting, setBooting] = useState(true);
   const [bootMessage, setBootMessage] = useState("");
+  const [postState, setPostState] = useState<"idle" | "loading" | "ready" | "not-found" | "error">("idle");
+  const [submitStage, setSubmitStage] = useState<SubmissionStage>("recipient");
+  const [submitOutcome, setSubmitOutcome] = useState<"idle" | "pending" | "rejected" | "timed-out" | "failed" | "confirmed">("idle");
+  const feedRequestId = useRef(0);
+  const postRequestId = useRef(0);
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [selectedOrganizationId, setSelectedOrganizationId] = useState("");
   const [demoPrivateKey, setDemoPrivateKey] = useState<JsonWebKey | null>(null);
 
-  const [reportBody, setReportBody] = useState(DEMO_BODY);
+  const [reportBody, setReportBody] = useState("");
   const [evidence, setEvidence] = useState<EvidencePayload[]>([]);
   const [receiptPassword, setReceiptPassword] = useState("");
   const [requestedPublicRelease, setRequestedPublicRelease] = useState(true);
@@ -245,16 +275,8 @@ export default function CanaryApp() {
   const [balanceState, setBalanceState] = useState<"idle" | "pending" | "success" | "error">("idle");
 
   const selectedOrganization = organizations.find((org) => org.id === selectedOrganizationId) ?? organizations[0];
-  const activePost = posts.find((post) => post.id === activePostId) ?? posts[0];
+  const activePost = posts.find((post) => post.id === activePostId);
   const walletReadiness = walletGate({ account: walletAccount, specs: walletSpecs, chain: walletChain });
-  const completedIndex = Math.max(
-    STEPS.findIndex((entry) => entry.id === flow.step),
-    storedReport ? 2 : 0,
-    decryptedDraft ? 3 : 0,
-    posts.length ? 4 : 0,
-    verifiedClaim ? 7 : 0,
-    confirmedTransfer ? 8 : 0,
-  );
 
   useEffect(() => {
     let active = true;
@@ -305,7 +327,77 @@ export default function CanaryApp() {
     };
   }, []);
 
-  const navigate = (step: FlowStep) => setFlow((current) => transition(current, { type: "navigate", step }));
+  useEffect(() => {
+    if (surface !== "feed") return;
+    if (requestedFeedSort && requestedFeedSort !== "hot" && requestedFeedSort !== "new") {
+      router.replace("/");
+      return;
+    }
+    if (!booting) void refreshFeed(feedSort);
+  }, [booting, feedSort, requestedFeedSort, router, surface]);
+
+  useEffect(() => {
+    if (!requestedPostId) return;
+    void loadPost(requestedPostId);
+  }, [requestedPostId]);
+
+  const hasUnsubmittedDraft = surface === "submit" && !storedReport && Boolean(
+    reportBody.trim() || evidence.length || receiptPassword,
+  );
+
+  useEffect(() => {
+    if (!hasUnsubmittedDraft) return;
+    const warnBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warnBeforeUnload);
+    return () => window.removeEventListener("beforeunload", warnBeforeUnload);
+  }, [hasUnsubmittedDraft]);
+
+  useEffect(() => {
+    if (surface !== "submit") return;
+    const heading = document.getElementById("submit-step-heading");
+    heading?.focus();
+  }, [submitStage, surface]);
+
+  function setSubmissionStep(stage: SubmissionStage) {
+    setSubmitStage(stage);
+    setFlow((current) => transition(current, { type: "navigate", step: stageStep(stage) }));
+  }
+
+  function discardUnsubmittedDraft() {
+    setReportBody("");
+    setEvidence([]);
+    setReceiptPassword("");
+    setRequestedPublicRelease(true);
+    setSubmitOutcome("idle");
+    setSubmissionStep("recipient");
+  }
+
+  function confirmDraftDiscard() {
+    if (!hasUnsubmittedDraft) return true;
+    const confirmed = window.confirm("Leave this confidential draft? Its narrative, evidence, and receipt password exist only in this browser memory and will be lost.");
+    if (confirmed) discardUnsubmittedDraft();
+    return confirmed;
+  }
+
+  const navigate = (step: FlowStep) => {
+    if (step === "inbox") return setSubmissionStep("recipient");
+    if (step === "submit") return setSubmissionStep("report");
+    if (step === "receipt") return setSubmissionStep("receipt");
+    if (step === "feed") return router.push("/");
+    if (step === "post") return router.push(activePost ? `/post/${encodeURIComponent(activePost.id)}` : "/");
+    if (step === "claim") return router.push(activePost ? `/claim?post=${encodeURIComponent(activePost.id)}` : "/claim");
+    return router.push("/desk");
+  };
+
+  function withOrganizationToken(post: PublicPost): PublicPost {
+    return {
+      ...post,
+      token: organizations.find((organization) => organization.id === post.organizationId)?.supportedToken ?? post.token,
+    };
+  }
 
   async function selectEvidence(files: FileList | null) {
     try {
@@ -320,14 +412,14 @@ export default function CanaryApp() {
     }
   }
 
-  async function submitEncryptedReport(event: React.FormEvent) {
-    event.preventDefault();
+  async function submitEncryptedReport() {
     if (!selectedOrganization) return;
     if (reportBody.trim().length < 80) {
       setFlow((current) => transition(current, { type: "fail", message: "Add enough detail for the review desk (at least 80 characters)." }));
       return;
     }
     try {
+      setSubmitOutcome("pending");
       setFlow((current) => transition(current, { type: "start", message: "Canonicalizing report and creating a one-report authorship key…" }));
       const canonical = canonicalizeReport({
         organizationId: selectedOrganization.id,
@@ -437,8 +529,12 @@ export default function CanaryApp() {
           ? "Local demo ciphertext saved; this is not an organization or chain confirmation. Save the protected receipt now."
           : "Commitment and confidential API submission confirmed. Save the protected receipt now.",
       }));
+      setSubmitStage("receipt");
+      setSubmitOutcome("confirmed");
     } catch (error) {
-      setFlow((current) => transition(current, { type: "fail", message: error instanceof Error ? error.message : "Encrypted submission failed." }));
+      const failure = submissionFailure(error);
+      setSubmitOutcome(failure.outcome);
+      setFlow((current) => transition(current, { type: "fail", message: failure.message }));
     }
   }
 
@@ -545,40 +641,58 @@ export default function CanaryApp() {
     }
   }
 
-  async function refreshFeed() {
+  async function refreshFeed(sort: "hot" | "new") {
     if (mode === "demo") return;
+    const requestId = ++feedRequestId.current;
     try {
-      setFlow((current) => transition(current, { type: "start", message: "Loading the Hot-ranked public ledger…" }));
-      const response = await canaryApi.feed();
-      const withTokens = (response.posts ?? []).map((post) => ({
-        ...post,
-        token: organizations.find((organization) => organization.id === post.organizationId)?.supportedToken ?? post.token,
-      }));
-      setPosts(withTokens);
-      if (!activePostId && response.posts?.[0]) setActivePostId(response.posts[0].id);
+      setFlow((current) => transition(current, { type: "start", message: `Loading the ${sort === "new" ? "newest" : "Hot-ranked"} public ledger…` }));
+      const response = await canaryApi.feed(sort);
+      if (requestId !== feedRequestId.current) return;
+      setPosts((response.posts ?? []).map(withOrganizationToken));
       setFlow((current) => transition(current, { type: "succeed", message: "Public feed refreshed." }));
     } catch (error) {
+      if (requestId !== feedRequestId.current) return;
       setFlow((current) => transition(current, { type: "fail", message: error instanceof Error ? error.message : "Public feed unavailable." }));
     }
   }
 
-  async function submitVote(direction: "up" | "down", duplicate = false) {
-    if (!activePost) return;
+  async function loadPost(postId: string) {
+    if (mode === "demo") return;
+    const requestId = ++postRequestId.current;
+    setActivePostId("");
+    setPostState("loading");
+    try {
+      const withToken = withOrganizationToken(await canaryApi.post(postId));
+      if (requestId !== postRequestId.current) return;
+      setPosts((current) => [withToken, ...current.filter((candidate) => candidate.id !== withToken.id)]);
+      setActivePostId(withToken.id);
+      setPostState("ready");
+    } catch {
+      if (requestId !== postRequestId.current) return;
+      setActivePostId("");
+      setPostState("not-found");
+    }
+  }
+
+  async function submitVote(postId: string, direction: "up" | "down", duplicate = false) {
+    const post = posts.find((candidate) => candidate.id === postId);
+    if (!post) return;
+    setActivePostId(postId);
     setVoteState("pending");
     try {
       if (mode === "demo") {
         const identity = voterIdentity ?? createLocalIdentity();
         if (!voterIdentity) setVoterIdentity(identity);
         const intentId = duplicate && lastVoteIntent ? lastVoteIntent : crypto.randomUUID();
-        signVoteIntent(identity, { postId: activePost.id, direction, intentId });
+        signVoteIntent(identity, { postId: post.id, direction, intentId });
         if (duplicate || voteState === "success") {
           setVoteState("duplicate");
           return;
         }
         const updated = {
-          ...activePost,
-          upvotes: activePost.upvotes + (direction === "up" ? 1 : 0),
-          downvotes: activePost.downvotes + (direction === "down" ? 1 : 0),
+          ...post,
+          upvotes: post.upvotes + (direction === "up" ? 1 : 0),
+          downvotes: post.downvotes + (direction === "down" ? 1 : 0),
         };
         setPosts((current) => current.map((post) => (post.id === updated.id ? updated : post)));
         setLastVoteIntent(intentId);
@@ -589,11 +703,11 @@ export default function CanaryApp() {
       if (!walletAccount || !walletAddress) throw new Error("Connect a wallet to sign this vote.");
       const intentId = duplicate && lastVoteIntent ? lastVoteIntent : crypto.randomUUID();
       const signature = normalizeWalletSignature(await signVote(walletAccount, {
-        postId: activePost.id,
+        postId: post.id,
         direction,
         intentId,
       }));
-      const response = await canaryApi.vote(activePost.id, {
+      const response = await canaryApi.vote(post.id, {
         walletAddress,
         direction,
         intentId,
@@ -653,11 +767,8 @@ export default function CanaryApp() {
         transactionHash,
         amount: num.toBigInt(baseUnits).toString(),
       });
-      const response = await canaryApi.feed();
-      setPosts(response.posts.map((post) => ({
-        ...post,
-        token: organizations.find((organization) => organization.id === post.organizationId)?.supportedToken ?? post.token,
-      })));
+      const response = await canaryApi.feed(feedSort);
+      setPosts(response.posts.map(withOrganizationToken));
       setTipState("success");
       setTipMessage("Confirmed private tip reconciled. Hot rank now reflects the service response.");
     } catch (error) {
@@ -874,12 +985,12 @@ export default function CanaryApp() {
     }
   }
 
-  const sortedPosts = useMemo(() => [...posts].sort((left, right) => right.hotRank - left.hotRank), [posts]);
+  const feedPosts = posts;
 
   function renderInbox() {
     return (
       <>
-        <SectionTitle kicker="Secure intake / newsroom desk" title="Choose the inbox that can act." deck="Every desk publishes its encryption key, accepted shielded token, and reward policy before you disclose anything." />
+        <SectionTitle focusTarget kicker="Secure intake / newsroom desk" title="Choose the inbox that can act." deck="Every desk publishes its encryption key, accepted shielded token, and reward policy before you disclose anything." />
         {booting ? <Notice tone="pending">Generating an ephemeral local demo key and discovering organization inboxes…</Notice> : null}
         {bootMessage ? <Notice tone={mode === "demo" ? "note" : "danger"}>{bootMessage}</Notice> : null}
         <div className={styles.inboxGrid}>
@@ -906,7 +1017,7 @@ export default function CanaryApp() {
           </div>
         ) : null}
         <div className={styles.actionRow}>
-          <button className={styles.primaryButton} type="button" disabled={!selectedOrganization || booting} onClick={() => navigate("submit")}>Open secure report form <span>→</span></button>
+          <button className={styles.primaryButton} type="button" disabled={!selectedOrganization || booting} onClick={() => setSubmissionStep("report")}>Continue to report <span>→</span></button>
         </div>
       </>
     );
@@ -915,8 +1026,8 @@ export default function CanaryApp() {
   function renderSubmit() {
     return (
       <>
-        <SectionTitle kicker="Confidential submission" title="Put the evidence on record—without putting it in the clear." deck="Canary canonicalizes, signs, and encrypts in this browser before the service sees a byte." />
-        <form className={styles.formSheet} onSubmit={submitEncryptedReport}>
+        <SectionTitle focusTarget kicker="Confidential submission" title="Put the evidence on record—without putting it in the clear." deck="Canary canonicalizes, signs, and encrypts in this browser before the service sees a byte." />
+        <form className={styles.formSheet} onSubmit={(event) => { event.preventDefault(); setSubmissionStep("confirm"); }}>
           <div className={styles.sheetIndex}>FORM 02-A</div>
           <label className={styles.field}>
             <span>Report narrative <em>required</em></span>
@@ -945,8 +1056,50 @@ export default function CanaryApp() {
           <div className={styles.processRail} aria-label="Encrypted submission stages">
             <span>Canonicalize</span><span>Create Stark authorship key</span><span>Encrypt to newsroom</span><span>Submit ciphertext</span>
           </div>
-          <button className={styles.primaryButton} disabled={flow.status === "pending"} type="submit">{flow.status === "pending" ? "Encrypting and submitting…" : "Encrypt confidential report"}</button>
+          <button className={styles.primaryButton} disabled={flow.status === "pending"} type="submit">Continue to confirmation <span>→</span></button>
         </form>
+      </>
+    );
+  }
+
+  function renderSubmitConfirmation() {
+    return (
+      <>
+        <SectionTitle focusTarget kicker="Confirm and submit" title="Review the recipient before Canary encrypts the report." deck="The narrative, evidence, and receipt password remain only in this browser memory until the encrypted package and commitment succeed." />
+        <section className={styles.confirmationSheet}>
+          <dl>
+            <div><dt>Recipient</dt><dd>{selectedOrganization?.name ?? "No active newsroom"}</dd></div>
+            <div><dt>Report</dt><dd>{reportBody.trim().length} characters · {evidence.length} evidence file{evidence.length === 1 ? "" : "s"}</dd></div>
+            <div><dt>Public release</dt><dd>{requestedPublicRelease ? "Prepared, never automatic" : "Keep confidential after receipt"}</dd></div>
+            <div><dt>Receipt</dt><dd>Password stays local and is never recoverable by Canary.</dd></div>
+          </dl>
+          <p className={styles.confirmationExcerpt}>{reportBody.trim() || "No report narrative is ready."}</p>
+          <div className={styles.splitActions}>
+            <button className={styles.secondaryButton} type="button" disabled={flow.status === "pending"} onClick={() => setSubmissionStep("report")}>Back to report</button>
+            <button className={styles.primaryButton} type="button" disabled={!selectedOrganization || flow.status === "pending"} onClick={() => void submitEncryptedReport()}>{flow.status === "pending" ? "Encrypting and submitting…" : "Encrypt and submit confidential report"}</button>
+          </div>
+        </section>
+      </>
+    );
+  }
+
+  function renderSubmitSurface() {
+    const steps: { id: SubmissionStage; label: string }[] = [
+      { id: "recipient", label: "Recipient" },
+      { id: "report", label: "Report" },
+      { id: "confirm", label: "Confirm and submit" },
+      { id: "receipt", label: "Receipt and release" },
+    ];
+    return (
+      <>
+        <ol className={styles.submitStepper} aria-label="Confidential report progress">
+          {steps.map((step, index) => <li key={step.id} aria-current={submitStage === step.id ? "step" : undefined}><span>{index + 1}</span>{step.label}</li>)}
+        </ol>
+        {submitOutcome !== "idle" ? <div className={styles.submissionState} role="status">{submitOutcome === "pending" ? "Submission in progress" : submitOutcome === "confirmed" ? "Submission confirmed" : submitOutcome === "rejected" ? "Submission rejected — review the wallet request and retry deliberately." : submitOutcome === "timed-out" ? "Submission timed out — no report is marked submitted until both encrypted upload and commitment confirm." : "Submission failed — correct the reported problem before retrying."}</div> : null}
+        {submitStage === "recipient" ? renderInbox() : null}
+        {submitStage === "report" ? renderSubmit() : null}
+        {submitStage === "confirm" ? renderSubmitConfirmation() : null}
+        {submitStage === "receipt" ? renderReceipt() : null}
       </>
     );
   }
@@ -956,7 +1109,7 @@ export default function CanaryApp() {
     const releaseReady = receiptDownloaded && receiptConfirmed;
     return (
       <>
-        <SectionTitle kicker={mode === "demo" ? "Local demo receipt" : "Submission confirmed"} title="Your receipt is the only path back." deck="Canary does not have a recovery copy of the author secret or password. Save the protected file before leaving this page." />
+        <SectionTitle focusTarget kicker={mode === "demo" ? "Local demo receipt" : "Submission confirmed"} title="Your receipt is the only path back." deck="Canary does not have a recovery copy of the author secret or password. Save the protected file before leaving this page." />
         <article className={styles.receiptSheet}>
           <div className={styles.receiptSeal}>CONFIDENTIAL<br />RECEIVED</div>
           <dl>
@@ -1041,25 +1194,47 @@ export default function CanaryApp() {
   function renderFeed() {
     return (
       <>
-        <SectionTitle kicker="Public-interest ledger" title="Hot disclosures, ranked after confirmed support." deck="Cards expose only the public package and aggregate signals—never voter wallets, tip identities, or exact pooled totals." />
-        <div className={styles.feedBar}><span>RANKING: HOT</span><button className={styles.textButton} onClick={refreshFeed} type="button">Refresh feed</button></div>
-        <div className={styles.feedList}>
-          {sortedPosts.length ? sortedPosts.map((post, index) => (
+        <SectionTitle kicker="Public disclosures" title="Public-interest reports, released by their authors." deck="Browse deliberately public material. Confidential reports remain private unless their author completes a separate, irreversible release." />
+        <div className={styles.feedBar}>
+          <div className={styles.sortTabs} aria-label="Feed order">
+            <button type="button" aria-pressed={feedSort === "hot"} onClick={() => router.push("/")}>Hot</button>
+            <button type="button" aria-pressed={feedSort === "new"} onClick={() => router.push("/?sort=new")}>New</button>
+          </div>
+          <button className={styles.textButton} onClick={() => void refreshFeed(feedSort)} type="button">Refresh feed</button>
+        </div>
+        <div className={styles.readerGrid}>
+          <div className={styles.feedList}>
+            {feedPosts.length ? feedPosts.map((post) => (
             <article className={styles.feedCard} key={post.id}>
-              <div className={styles.rankNumber}>{String(index + 1).padStart(2, "0")}</div>
+              <div className={styles.voteRail}>
+                <button type="button" aria-label={`Upvote ${post.headline}`} disabled={voteState === "pending" && activePostId === post.id} onClick={() => void submitVote(post.id, "up")}>↑</button>
+                <b aria-live="polite">{post.upvotes - post.downvotes}</b>
+                <button type="button" aria-label={`Downvote ${post.headline}`} disabled={voteState === "pending" && activePostId === post.id} onClick={() => void submitVote(post.id, "down")}>↓</button>
+              </div>
               <div className={styles.feedBody}>
                 <div className={styles.feedMeta}>PUBLISHED {new Date(post.publishedAt).toLocaleDateString()} · VERIFIED AUTHORSHIP</div>
                 <h2>{post.headline}</h2>
                 <p>{post.disclosure.slice(0, 240)}{post.disclosure.length > 240 ? "…" : ""}</p>
-                <button className={styles.textButton} type="button" onClick={() => { setActivePostId(post.id); navigate("post"); }}>Read disclosure →</button>
+                <Link className={styles.textButton} href={`/post/${encodeURIComponent(post.id)}`}>Open disclosure →</Link>
+                {activePostId === post.id && voteState === "success" ? <small className={styles.voteFeedback}>Signed vote accepted. The current order stays stable until you refresh or change sort.</small> : null}
+                {activePostId === post.id && voteState === "duplicate" ? <small className={styles.voteFeedback}>Duplicate vote retry detected; totals were not changed.</small> : null}
+                {activePostId === post.id && voteState === "error" ? <small className={styles.voteFeedback}>Vote signing or submission failed. Reconnect and retry.</small> : null}
               </div>
               <dl className={styles.signalColumn}>
-                <div><dt>UP</dt><dd>{post.upvotes}</dd></div><div><dt>DOWN</dt><dd>{post.downvotes}</dd></div><div><dt>SUPPORT</dt><dd>{Math.round(post.supportScore)}</dd></div>
+                <div><dt>SUPPORT</dt><dd>{Math.round(post.supportScore)}</dd></div>
               </dl>
             </article>
           )) : (
-            <div className={styles.emptyState}><span>NO PUBLIC RECORDS</span><h2>The ledger is quiet.</h2><p>Publish a confirmed confidential report or refresh the service feed.</p><button className={styles.secondaryButton} onClick={refreshFeed} type="button">Try refresh</button></div>
+            <div className={styles.emptyState}><span>NO PUBLIC DISCLOSURES</span><h2>The public ledger is quiet.</h2><p>A confidential report is never shown here unless its author deliberately releases it.</p><Link className={styles.primaryButton} href="/submit">Submit a report</Link></div>
           )}
+          </div>
+          <aside className={styles.readerAside}>
+            <h2>How Canary works</h2>
+            <p>Sources encrypt a report for a newsroom, keep a protected authorship receipt, and may later release a separate public version.</p>
+            <h3>Privacy boundary</h3>
+            <p>Public posts show released text and aggregate signals. Private STRK20 support hides the ordinary sender, receiver, amount, and token graph from public observers, not all timing or endpoint information.</p>
+            <Link className={styles.secondaryButton} href="/submit">Submit a report →</Link>
+          </aside>
         </div>
         <Notice tone="note">Support score is a rounded aggregate signal, not an exact pooled balance. Wallet and tip identities are intentionally absent.</Notice>
       </>
@@ -1067,7 +1242,11 @@ export default function CanaryApp() {
   }
 
   function renderPost() {
-    if (!activePost) return <div className={styles.emptyState}><h2>No public post selected.</h2><button className={styles.secondaryButton} onClick={() => navigate("feed")}>Return to feed</button></div>;
+    if (postState === "loading" || !activePost) {
+      const title = postState === "loading" ? "Loading disclosure…" : postState === "not-found" ? "This disclosure is unavailable." : "This disclosure could not be loaded.";
+      const detail = postState === "not-found" ? "No private report or organization information is exposed for an unknown public URL." : "Return to the public ledger and try again.";
+      return <div className={styles.emptyState}><h2>{title}</h2><p>{detail}</p><Link className={styles.secondaryButton} href="/">Return to feed</Link></div>;
+    }
     const tipPending = ["approval", "confirming", "reconciling"].includes(tipState);
     return (
       <>
@@ -1081,9 +1260,9 @@ export default function CanaryApp() {
         <div className={styles.publicActions}>
           <section>
             <div className={styles.actionLabel}>SIGNED PUBLIC SIGNAL</div><h2>Does this disclosure serve the public interest?</h2>
-            <div className={styles.voteButtons}><button disabled={voteState === "pending"} onClick={() => submitVote("up")} type="button">↑ Up <b>{activePost.upvotes}</b></button><button disabled={voteState === "pending"} onClick={() => submitVote("down")} type="button">↓ Down <b>{activePost.downvotes}</b></button></div>
+            <div className={styles.voteButtons}><button disabled={voteState === "pending"} onClick={() => void submitVote(activePost.id, "up")} type="button">↑ Up <b>{activePost.upvotes}</b></button><button disabled={voteState === "pending"} onClick={() => void submitVote(activePost.id, "down")} type="button">↓ Down <b>{activePost.downvotes}</b></button></div>
             {mode === "demo" ? <small>Local demo simulates signature acceptance; no network signature is claimed.</small> : <small>A one-session Stark key signs the vote. The public feed stores aggregates, not voter identities.</small>}
-            {voteState === "success" ? <Notice tone="success">Signed vote accepted. <button className={styles.inlineButton} type="button" onClick={() => submitVote(lastVoteDirection, true)}>Retry same vote</button></Notice> : null}
+            {voteState === "success" ? <Notice tone="success">Signed vote accepted. <button className={styles.inlineButton} type="button" onClick={() => void submitVote(activePost.id, lastVoteDirection, true)}>Retry same vote</button></Notice> : null}
             {voteState === "duplicate" ? <Notice tone="note">Duplicate vote retry detected; totals were not changed.</Notice> : null}
             {voteState === "error" ? <Notice tone="danger">Vote signing or submission failed. Reconnect and retry.</Notice> : null}
           </section>
@@ -1096,12 +1275,14 @@ export default function CanaryApp() {
             <small>Gas may be sponsored, but pool-fee UX is still evolving. No public-transfer fallback is used.</small>
           </section>
         </div>
-        <div className={styles.actionRow}><button className={styles.primaryButton} type="button" onClick={() => navigate("claim")}>I authored this report—claim tips <span>→</span></button></div>
+        <div className={styles.actionRow}><Link className={styles.primaryButton} href={`/claim?post=${encodeURIComponent(activePost.id)}`}>I authored this report—claim tips <span>→</span></Link></div>
       </>
     );
   }
 
   function renderClaim() {
+    if (!claimPostId) return <div className={styles.emptyState}><h2>Choose a disclosure before claiming tips.</h2><p>Open the relevant public disclosure so Canary can bind the receipt challenge to that report.</p><Link className={styles.secondaryButton} href="/">Return to feed</Link></div>;
+    if (!activePost) return <div className={styles.emptyState}><h2>{postState === "not-found" ? "This disclosure is unavailable." : "Loading disclosure…"}</h2><Link className={styles.secondaryButton} href="/">Return to feed</Link></div>;
     const receiptReady = Boolean(unlockedClaim);
     const challengeFresh = challenge?.state === "fresh" && Date.parse(challenge.expiresAt) > Date.now();
     return (
@@ -1180,36 +1361,48 @@ export default function CanaryApp() {
     );
   }
 
-  const screens: Record<FlowStep, () => React.ReactNode> = {
-    inbox: renderInbox,
-    submit: renderSubmit,
-    receipt: renderReceipt,
-    review: renderReview,
-    feed: renderFeed,
-    post: renderPost,
-    claim: renderClaim,
-    payout: renderPayout,
-    complete: renderComplete,
+  function renderDesk() {
+    return (
+      <>
+        {renderReview()}
+        {verifiedClaim ? (confirmedTransfer ? renderComplete() : renderPayout()) : (
+          <Notice tone="note">A verified claim becomes available to this desk only in the active browser session after the receipt-based claim flow completes. Canary never places a claim token or reward destination in a URL or browser storage.</Notice>
+        )}
+      </>
+    );
+  }
+
+  const content = surface === "feed"
+    ? renderFeed()
+    : surface === "post"
+      ? renderPost()
+      : surface === "submit"
+        ? renderSubmitSurface()
+        : surface === "claim"
+          ? renderClaim()
+          : renderDesk();
+
+  const claimHref = activePost ? `/claim?post=${encodeURIComponent(activePost.id)}` : "/claim";
+  const protectDraftNavigation = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!confirmDraftDiscard()) event.preventDefault();
   };
 
   return (
     <div className={styles.appShell}>
       <header className={styles.masthead}>
-        <button className={styles.wordmark} type="button" onClick={() => navigate("inbox")} aria-label="Canary home"><span className={styles.canaryMark}>C</span><span><b>CANARY</b><small>THE CONFIDENTIAL RECORD</small></span></button>
-        <div className={styles.issueLine}><span>BUILDSTRK20 EDITION</span><span>VOL. 01</span><span>{new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }).toUpperCase()}</span></div>
-        <div className={styles.walletArea}><span className={`${styles.modeFlag} ${mode === "demo" ? styles.modeDemo : ""}`}>{mode === "demo" ? "LOCAL DEMO" : "SERVICE MODE"}</span><SelectWallet variant="nav" /></div>
+        <Link className={styles.wordmark} href="/" onClick={protectDraftNavigation} aria-label="Canary public disclosures"><span className={styles.canaryMark}>C</span><span><b>CANARY</b><small>PUBLIC-INTEREST DISCLOSURES</small></span></Link>
+        <Link className={styles.mobileSubmit} href="/submit" onClick={protectDraftNavigation}>Submit</Link>
+        <nav className={styles.globalNav} aria-label="Canary navigation">
+          <Link className={styles.submitLink} href="/submit" onClick={protectDraftNavigation}>Submit a report</Link>
+          <Link href={claimHref} onClick={protectDraftNavigation}>Claim tips</Link>
+          <Link href="/desk" onClick={protectDraftNavigation}>Desk</Link>
+        </nav>
+        <div className={styles.walletArea}><span className={`${styles.modeFlag} ${mode === "demo" ? styles.modeDemo : ""}`}>{mode === "demo" ? "LOCAL DEMO" : "SERVICE MODE"}</span><SelectWallet variant="nav" /><details className={styles.utilityMenu}><summary>More</summary><Link href={claimHref} onClick={protectDraftNavigation}>Claim tips</Link><Link href="/desk" onClick={protectDraftNavigation}>Desk</Link></details></div>
       </header>
-      <div className={styles.bodyGrid}>
-        <aside className={styles.rail} aria-label="Canary product flow">
-          <div className={styles.railLabel}>CASE FLOW / 9 STATES</div>
-          <nav>{STEPS.map((entry, index) => <button type="button" key={entry.id} className={`${flow.step === entry.id ? styles.railActive : ""} ${index <= completedIndex ? styles.railVisited : ""}`} onClick={() => navigate(entry.id)}><span>{entry.no}</span><b>{entry.label}</b><small>{entry.role}</small></button>)}</nav>
-          <div className={styles.railPrivacy}><b>THE BOUNDARY</b><p>Canary asks the wallet to act. It never receives viewing keys, notes, or proofs.</p></div>
-        </aside>
-        <main className={styles.main} id="main-content">
-          <StatusLine flow={flow} />
-          <div className={styles.screen} key={flow.step}>{screens[flow.step]()}</div>
-        </main>
-      </div>
+      <main className={styles.main} id="main-content">
+        <StatusLine flow={flow} />
+        <div className={styles.screen} key={`${surface}-${pathname}`}>{content}</div>
+      </main>
       <footer className={styles.footer}><span>CANARY / PUBLIC-INTEREST DISCLOSURE</span><span>CONFIDENTIAL BY DEFAULT · DISCLOSURE BY DELIBERATE ACT</span></footer>
     </div>
   );

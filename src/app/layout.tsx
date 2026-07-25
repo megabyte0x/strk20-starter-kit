@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
+import { Suspense } from "react";
 import { Barlow_Condensed, IBM_Plex_Mono, Newsreader } from "next/font/google";
+import CanaryApp from "@/features/canary/CanaryApp";
 import "./globals.css";
 
 const display = Barlow_Condensed({
@@ -31,7 +33,10 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="en" className={`${display.variable} ${body.variable} ${mono.variable}`}>
-      <body>{children}</body>
+      <body>
+        <Suspense fallback={<main id="main-content" />}> <CanaryApp /> </Suspense>
+        {children}
+      </body>
     </html>
   );
 }

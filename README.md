@@ -42,7 +42,8 @@ All mutation routes accept same-origin `application/json` and return structured 
 - `POST /api/reports` — client-generated report ID, encrypted envelope plus its SHA-256 `encryptedDigest`, canonical plaintext `reportHash`, author public key/signature, and commitment transaction hash; the signature is verified before storage
 - `GET /api/reports` — organization-review records including ciphertext envelopes and the committed author public key/signature needed for local package validation; never plaintext, private keys, receipt secrets, or commitment transaction hashes
 - `POST /api/reports/:reportId/publish` — deliberate public package plus committed-author signature
-- `GET /api/feed` — public package, vote aggregates, rounded support score, deterministic Hot score, and tip-open state; never exact tip data
+- `GET /api/feed?sort=hot|new` — public package, vote aggregates, rounded support score, deterministic Hot or newest-first ordering, and tip-open state; invalid sort values return a validation error and never exact tip data
+- `GET /api/posts/:postId` — one redacted, deliberately released public post; an unavailable ID returns the standard 404 envelope and never private report or organization-review data
 - `POST /api/posts/:postId/votes` — connected wallet address plus its post-specific Starknet `signMessage` intent; real account-signature verification fails closed when unconfigured
 - `POST /api/posts/:postId/tips` — transaction hash, connected payer wallet address, and exact amount; the address is immediately HMACed and only the HMAC reaches reconciliation/persistence
 - `POST /api/posts/:postId/challenges` — `{}`; returns a random ten-minute bound challenge
