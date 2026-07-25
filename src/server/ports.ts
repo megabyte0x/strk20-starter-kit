@@ -1,0 +1,60 @@
+import type { CommitmentCoordinates } from "@/contracts/canaryCommitment";
+import type {
+  CiphertextEnvelope,
+  ConfirmationKind,
+  TransferStatus,
+  VoteDirection,
+  WalletSignature,
+} from "@/domain/types";
+
+export interface ContentStore {
+  putEncryptedEnvelope(envelope: CiphertextEnvelope): Promise<{ cid: string }>;
+  putPublicPackage(value: unknown): Promise<{ cid: string }>;
+}
+
+export interface CommitmentVerification {
+  kind: ConfirmationKind;
+  status: "confirmed" | "demo_confirmed" | "failed";
+  reason?: string;
+}
+
+export interface ChainCommitmentVerifier {
+  verify(input: CommitmentCoordinates & { transactionHash: string }): Promise<CommitmentVerification>;
+}
+
+export interface TransferVerificationInput {
+  action: "tip" | "payout";
+  transactionHash: string;
+  organizationId: string;
+  postId: string;
+  tokenAmount: string;
+  payerWalletId?: string;
+  destination?: string;
+}
+
+export interface TransferVerification {
+  kind: ConfirmationKind;
+  transactionStatus: TransferStatus;
+  reconciled: boolean;
+  reason?: string;
+}
+
+export interface Strk20Reconciler {
+  reconcile(input: TransferVerificationInput): Promise<TransferVerification>;
+}
+
+export interface WalletVoteVerificationInput {
+  walletAddress: string;
+  postId: string;
+  direction: VoteDirection;
+  intentId: string;
+  typedData: Record<string, unknown>;
+  signature: WalletSignature;
+}
+
+export interface WalletVoteVerifier {
+  verify(input: WalletVoteVerificationInput): Promise<{
+    kind: ConfirmationKind;
+    valid: boolean;
+  }>;
+}

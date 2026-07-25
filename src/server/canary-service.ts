@@ -1,0 +1,796 @@
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  createHmac,
+  randomBytes,
+  randomUUID,
+} from "node:crypto";
+import {
+  canonicalJson,
+  publishAuthorizationPayload,
+  sha256Hex,
+  starkMessageHash,
+  walletVoteTypedData,
+} from "@/domain/canonical";
+import { conflict, DomainError, notFound } from "@/domain/errors";
+import { rankPost } from "@/domain/ranking";
+import { verifyStarkSignature } from "@/domain/signatures";
+import type {
+  CiphertextEnvelope,
+  DatabaseState,
+  Organization,
+  PostRecord,
+  PublicOrganizationDto,
+  PublicPostDto,
+  PublicReportDto,
+  PublicReportPackage,
+  StarkSignature,
+  TransferStatus,
+  VoteDirection,
+  WalletSignature,
+} from "@/domain/types";
+import type { ContentStore, ChainCommitmentVerifier, Strk20Reconciler, WalletVoteVerifier } from "./ports";
+import { FileRepository } from "./file-repository";
+
+type SignatureVerifier = (
+  publicKey: string,
+  messageHash: string,
+  signature: StarkSignature,
+) => boolean;
+
+interface ServiceOptions {
+  repository: FileRepository;
+  contentStore: ContentStore;
+  commitmentVerifier: ChainCommitmentVerifier;
+  reconciler: Strk20Reconciler;
+  walletVoteVerifier: WalletVoteVerifier;
+  serverSecret: string;
+  chainId: string;
+  now?: () => Date;
+  signatureVerifier?: SignatureVerifier;
+}
+
+interface ClaimTokenPayload {
+  version: 1;
+  postId: string;
+  reportId: string;
+  challengeId: string;
+  expiresAt: string;
+}
+
+function publicOrganization(organization: Organization): PublicOrganizationDto {
+  return {
+    id: organization.id,
+    name: organization.name,
+    slug: organization.slug,
+    encryptionPublicKey: organization.encryptionPublicKey,
+    rewardTokenAddress: organization.rewardTokenAddress,
+    rewardTokenSymbol: organization.rewardTokenSymbol,
+    minimumTip: organization.minimumTip,
+  };
+}
+
+function publicReport(report: DatabaseState["reports"][number]): PublicReportDto {
+  return {
+    id: report.id,
+    organizationId: report.organizationId,
+    reportHash: report.reportHash,
+    encryptedDigest: report.encryptedDigest,
+    authorPublicKey: report.authorPublicKey,
+    authorSignature: report.authorSignature,
+    envelope: report.envelope,
+    storageCid: report.storageCid,
+    status: report.status,
+    confirmationKind: report.confirmationKind,
+    createdAt: report.createdAt,
+    publishedAt: report.publishedAt,
+    postId: report.postId,
+  };
+}
+
+function confirmationError(status: TransferStatus, reason?: string): DomainError {
+  if (status === "reconciliation_failed") {
+    return new DomainError(
+      "RECONCILIATION_FAILURE",
+      "The organization could not reconcile this private transfer",
+      422,
+      reason ? { reason } : undefined,
+    );
+  }
+  return new DomainError(
+    "UNCONFIRMED_TRANSACTION",
+    `The transaction is ${status.replaceAll("_", " ")}`,
+    422,
+    reason ? { reason } : undefined,
+  );
+}
+
+export class CanaryService {
+  private readonly now: () => Date;
+  private readonly signatureVerifier: SignatureVerifier;
+  private readonly tokenKey: Buffer;
+
+  constructor(private readonly options: ServiceOptions) {
+    if (options.serverSecret.length < 32) {
+      throw new Error("CANARY_SERVER_SECRET must contain at least 32 characters");
+    }
+    this.now = options.now ?? (() => new Date());
+    this.signatureVerifier = options.signatureVerifier ?? verifyStarkSignature;
+    this.tokenKey = createHash("sha256").update(options.serverSecret).digest();
+  }
+
+  async listOrganizations(): Promise<PublicOrganizationDto[]> {
+    const state = await this.options.repository.read();
+    return state.organizations.filter((organization) => organization.active).map(publicOrganization);
+  }
+
+  async submitReport(input: {
+    reportId: string;
+    organizationId: string;
+    encryptedDigest: string;
+    reportHash: string;
+    authorPublicKey: string;
+    authorSignature: StarkSignature;
+    commitmentTransactionHash: string;
+    envelope: CiphertextEnvelope;
+  }): Promise<PublicReportDto> {
+    const expectedDigest = sha256Hex(input.envelope);
+    if (expectedDigest.toLowerCase() !== input.encryptedDigest.toLowerCase()) {
+      throw new DomainError(
+        "MALFORMED_INPUT",
+        "encryptedDigest does not match the encrypted envelope",
+        400,
+      );
+    }
+    if (!this.signatureVerifier(input.authorPublicKey, input.reportHash, input.authorSignature)) {
+      throw new DomainError(
+        "SIGNATURE_FAILURE",
+        "The authorship signature does not match the canonical report hash and author key",
+        401,
+      );
+    }
+    const state = await this.options.repository.read();
+    const organization = state.organizations.find(
+      (candidate) => candidate.id === input.organizationId && candidate.active,
+    );
+    if (!organization) throw notFound("Organization");
+
+    const existing = state.reports.find((report) => report.id === input.reportId);
+    if (existing) {
+      if (
+        existing.organizationId !== input.organizationId ||
+        existing.encryptedDigest.toLowerCase() !== input.encryptedDigest.toLowerCase() ||
+        existing.reportHash.toLowerCase() !== input.reportHash.toLowerCase() ||
+        existing.authorPublicKey.toLowerCase() !== input.authorPublicKey.toLowerCase() ||
+        existing.authorSignature.r.toLowerCase() !== input.authorSignature.r.toLowerCase() ||
+        existing.authorSignature.s.toLowerCase() !== input.authorSignature.s.toLowerCase()
+      ) {
+        throw conflict("reportId is already bound to a different commitment");
+      }
+      return publicReport(existing);
+    }
+
+    const { cid } = await this.options.contentStore.putEncryptedEnvelope(input.envelope);
+    const verification = await this.options.commitmentVerifier.verify({
+      organizationId: input.organizationId,
+      reportId: input.reportId,
+      reportHash: input.reportHash,
+      encryptedDigest: input.encryptedDigest,
+      authorPublicKey: input.authorPublicKey,
+      storageCid: cid,
+      transactionHash: input.commitmentTransactionHash,
+    });
+    if (verification.status === "failed") {
+      throw new DomainError(
+        "UNCONFIRMED_TRANSACTION",
+        "The immutable report commitment could not be verified",
+        422,
+      );
+    }
+
+    return this.options.repository.transaction((draft) => {
+      const duplicate = draft.reports.find((report) => report.id === input.reportId);
+      if (duplicate) {
+        if (
+          duplicate.organizationId !== input.organizationId ||
+          duplicate.encryptedDigest.toLowerCase() !== input.encryptedDigest.toLowerCase() ||
+          duplicate.reportHash.toLowerCase() !== input.reportHash.toLowerCase() ||
+          duplicate.authorPublicKey.toLowerCase() !== input.authorPublicKey.toLowerCase() ||
+          duplicate.authorSignature.r.toLowerCase() !== input.authorSignature.r.toLowerCase() ||
+          duplicate.authorSignature.s.toLowerCase() !== input.authorSignature.s.toLowerCase()
+        ) {
+          throw conflict("reportId is already bound to a different commitment");
+        }
+        return publicReport(duplicate);
+      }
+      const record: DatabaseState["reports"][number] = {
+        id: input.reportId,
+        organizationId: input.organizationId,
+        reportHash: input.reportHash,
+        encryptedDigest: input.encryptedDigest,
+        authorPublicKey: input.authorPublicKey,
+        authorSignature: input.authorSignature,
+        envelope: input.envelope,
+        storageCid: cid,
+        commitmentTransactionHash: input.commitmentTransactionHash,
+        confirmationKind: verification.kind,
+        status: verification.status,
+        createdAt: this.now().toISOString(),
+      };
+      draft.reports.push(record);
+      return publicReport(record);
+    });
+  }
+
+  async listReports(organizationId?: string): Promise<PublicReportDto[]> {
+    const state = await this.options.repository.read();
+    return state.reports
+      .filter((report) => !organizationId || report.organizationId === organizationId)
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt) || left.id.localeCompare(right.id))
+      .map(publicReport);
+  }
+
+  async publishReport(input: {
+    reportId: string;
+    publicPackage: PublicReportPackage;
+    signature: StarkSignature;
+  }): Promise<PublicPostDto> {
+    const state = await this.options.repository.read();
+    const report = state.reports.find((candidate) => candidate.id === input.reportId);
+    if (!report) throw notFound("Report");
+    if (report.status !== "confirmed" && report.status !== "demo_confirmed") {
+      throw conflict("The confidential report is not confirmed");
+    }
+
+    const publicPackageHash = sha256Hex(input.publicPackage);
+    const messageHash = starkMessageHash(
+      publishAuthorizationPayload({
+        reportId: report.id,
+        reportHash: report.reportHash,
+        publicPackageHash,
+      }),
+    );
+    if (!this.signatureVerifier(report.authorPublicKey, messageHash, input.signature)) {
+      throw new DomainError(
+        "SIGNATURE_FAILURE",
+        "The public release signature does not match the committed author key",
+        401,
+      );
+    }
+
+    const alreadyPublished = report.postId
+      ? state.posts.find((post) => post.id === report.postId)
+      : undefined;
+    if (alreadyPublished) {
+      if (sha256Hex(alreadyPublished.publicPackage) !== publicPackageHash) {
+        throw conflict("Public release is irreversible and cannot be replaced");
+      }
+      return this.toPublicPost(alreadyPublished, state);
+    }
+
+    const { cid } = await this.options.contentStore.putPublicPackage(input.publicPackage);
+    return this.options.repository.transaction((draft) => {
+      const current = draft.reports.find((candidate) => candidate.id === input.reportId);
+      if (!current) throw notFound("Report");
+      if (current.postId) {
+        const post = draft.posts.find((candidate) => candidate.id === current.postId);
+        if (!post) throw new Error("Published report is missing its post");
+        if (sha256Hex(post.publicPackage) !== publicPackageHash) {
+          throw conflict("Public release is irreversible and cannot be replaced");
+        }
+        return this.toPublicPost(post, draft);
+      }
+      const publishedAt = this.now().toISOString();
+      const post: PostRecord = {
+        id: randomUUID(),
+        reportId: current.id,
+        organizationId: current.organizationId,
+        publicPackage: input.publicPackage,
+        publicPackageCid: cid,
+        publishedAt,
+        confirmationKind: current.confirmationKind,
+        payoutState: "open",
+      };
+      current.postId = post.id;
+      current.publishedAt = publishedAt;
+      draft.posts.push(post);
+      return this.toPublicPost(post, draft);
+    });
+  }
+
+  async listFeed(): Promise<PublicPostDto[]> {
+    const state = await this.options.repository.read();
+    return state.posts
+      .map((post) => this.toPublicPost(post, state))
+      .sort(
+        (left, right) =>
+          right.hotScore - left.hotScore ||
+          right.publishedAt.localeCompare(left.publishedAt) ||
+          left.id.localeCompare(right.id),
+      );
+  }
+
+  async vote(input: {
+    postId: string;
+    walletAddress: string;
+    direction: VoteDirection;
+    intentId: string;
+    signature: WalletSignature;
+  }) {
+    const state = await this.options.repository.read();
+    const post = state.posts.find((candidate) => candidate.id === input.postId);
+    if (!post) throw notFound("Post");
+    const typedData = walletVoteTypedData({
+      postId: input.postId,
+      direction: input.direction,
+      intentId: input.intentId,
+      chainId: this.options.chainId,
+    });
+    const verification = await this.options.walletVoteVerifier.verify({
+      ...input,
+      typedData: typedData as unknown as Record<string, unknown>,
+    });
+    if (!verification.valid) {
+      throw new DomainError("SIGNATURE_FAILURE", "The vote intent signature is invalid", 401);
+    }
+    const intentHash = sha256Hex(typedData);
+    const walletId = this.walletId(input.walletAddress);
+
+    return this.options.repository.transaction((draft) => {
+      const currentPost = draft.posts.find((candidate) => candidate.id === input.postId);
+      if (!currentPost) throw notFound("Post");
+      const existing = draft.votes.find(
+        (vote) => vote.postId === input.postId && vote.walletId === walletId,
+      );
+      if (existing) {
+        if (existing.intentHash === intentHash) {
+          return { ...this.toPublicPost(currentPost, draft), voteVerificationKind: verification.kind };
+        }
+        existing.direction = input.direction;
+        existing.intentHash = intentHash;
+        existing.updatedAt = this.now().toISOString();
+      } else {
+        draft.votes.push({
+          postId: input.postId,
+          walletId,
+          direction: input.direction,
+          intentHash,
+          verificationKind: verification.kind,
+          updatedAt: this.now().toISOString(),
+        });
+      }
+      return { ...this.toPublicPost(currentPost, draft), voteVerificationKind: verification.kind };
+    });
+  }
+
+  async tip(input: {
+    postId: string;
+    payerWalletAddress: string;
+    amount: string;
+    transactionHash: string;
+  }) {
+    const walletId = this.walletId(input.payerWalletAddress);
+    const pending = await this.options.repository.transaction((draft) => {
+      const post = draft.posts.find((candidate) => candidate.id === input.postId);
+      if (!post) throw notFound("Post");
+      if (post.payoutState === "closed") {
+        throw new DomainError("TIPS_CLOSED", "Tips are closed after the first confirmed payout", 409);
+      }
+      if (post.payoutState === "pending") {
+        throw conflict("A payout is currently being reconciled");
+      }
+      const existing = draft.tips.find(
+        (tip) => tip.postId === input.postId && tip.transactionHash === input.transactionHash,
+      );
+      if (existing) return existing;
+      const record: DatabaseState["tips"][number] = {
+        id: randomUUID(),
+        postId: input.postId,
+        walletId,
+        amount: input.amount,
+        transactionHash: input.transactionHash,
+        status: "pending",
+        reconciled: false,
+        confirmationKind: "chain",
+        createdAt: this.now().toISOString(),
+      };
+      draft.tips.push(record);
+      return record;
+    });
+    if (pending.status !== "pending") return this.publicTransfer(pending);
+
+    let verification;
+    try {
+      const state = await this.options.repository.read();
+      const post = state.posts.find((candidate) => candidate.id === input.postId);
+      if (!post) throw notFound("Post");
+      verification = await this.options.reconciler.reconcile({
+        action: "tip",
+        transactionHash: input.transactionHash,
+        organizationId: post.organizationId,
+        postId: post.id,
+        tokenAmount: input.amount,
+        payerWalletId: walletId,
+      });
+    } catch (error) {
+      await this.markTip(input.postId, input.transactionHash, "reconciliation_failed", false, "chain");
+      throw error;
+    }
+
+    const updated = await this.markTip(
+      input.postId,
+      input.transactionHash,
+      verification.transactionStatus,
+      verification.reconciled,
+      verification.kind,
+    );
+    if (updated.status !== "confirmed" && updated.status !== "demo_confirmed") {
+      throw confirmationError(updated.status, verification.reason);
+    }
+    if (updated.status === "confirmed" && !updated.reconciled) {
+      throw new DomainError(
+        "RECONCILIATION_FAILURE",
+        "The transaction confirmed but organization reconciliation failed",
+        422,
+      );
+    }
+    return this.publicTransfer(updated);
+  }
+
+  async createChallenge(postId: string) {
+    const state = await this.options.repository.read();
+    const post = state.posts.find((candidate) => candidate.id === postId);
+    if (!post) throw notFound("Post");
+    const report = state.reports.find((candidate) => candidate.id === post.reportId);
+    if (!report) throw notFound("Report");
+    const createdAt = this.now();
+    const expiresAt = new Date(createdAt.getTime() + 10 * 60 * 1000);
+    const challengeId = randomUUID();
+    const nonce = randomBytes(32).toString("hex");
+    const payload = {
+      action: "canary-claim",
+      version: 1,
+      chainId: this.options.chainId,
+      organizationId: post.organizationId,
+      reportId: report.id,
+      postId: post.id,
+      reportHash: report.reportHash,
+      authorPublicKey: report.authorPublicKey,
+      challengeId,
+      nonce,
+      expiresAt: expiresAt.toISOString(),
+    } as const;
+    const message = canonicalJson(payload);
+    const messageHash = starkMessageHash(payload);
+    await this.options.repository.transaction((draft) => {
+      draft.challenges.push({
+        id: challengeId,
+        postId: post.id,
+        reportId: report.id,
+        organizationId: post.organizationId,
+        reportHash: report.reportHash,
+        authorPublicKey: report.authorPublicKey,
+        chainId: this.options.chainId,
+        nonce,
+        message,
+        messageHash,
+        expiresAt: expiresAt.toISOString(),
+        status: "active",
+        createdAt: createdAt.toISOString(),
+      });
+    });
+    return { id: challengeId, message, messageHash, expiresAt: expiresAt.toISOString() };
+  }
+
+  async cancelChallenge(challengeId: string): Promise<void> {
+    await this.options.repository.transaction((draft) => {
+      const challenge = draft.challenges.find((candidate) => candidate.id === challengeId);
+      if (!challenge) throw notFound("Challenge");
+      if (challenge.status === "consumed") {
+        throw new DomainError("CHALLENGE_CONSUMED", "The challenge has already been consumed", 409);
+      }
+      challenge.status = "cancelled";
+    });
+  }
+
+  async claim(input: {
+    postId: string;
+    challengeId: string;
+    reportHash: string;
+    authorPublicKey: string;
+    signature: StarkSignature;
+  }) {
+    const state = await this.options.repository.read();
+    const challenge = state.challenges.find(
+      (candidate) => candidate.id === input.challengeId && candidate.postId === input.postId,
+    );
+    if (!challenge) throw notFound("Challenge");
+    if (challenge.status === "consumed") {
+      throw new DomainError("CHALLENGE_CONSUMED", "The challenge has already been consumed", 409);
+    }
+    if (challenge.status === "cancelled") {
+      throw conflict("The challenge was cancelled");
+    }
+    if (new Date(challenge.expiresAt).getTime() <= this.now().getTime()) {
+      throw new DomainError("CHALLENGE_EXPIRED", "The challenge has expired", 410);
+    }
+    if (
+      input.reportHash.toLowerCase() !== challenge.reportHash.toLowerCase() ||
+      input.authorPublicKey.toLowerCase() !== challenge.authorPublicKey.toLowerCase()
+    ) {
+      throw new DomainError(
+        "SIGNATURE_FAILURE",
+        "The claim does not match the committed report and author key",
+        401,
+      );
+    }
+    if (!this.signatureVerifier(challenge.authorPublicKey, challenge.messageHash, input.signature)) {
+      throw new DomainError("SIGNATURE_FAILURE", "The claim signature is invalid", 401);
+    }
+
+    await this.options.repository.transaction((draft) => {
+      const current = draft.challenges.find((candidate) => candidate.id === input.challengeId);
+      if (!current) throw notFound("Challenge");
+      if (current.status === "consumed") {
+        throw new DomainError("CHALLENGE_CONSUMED", "The challenge has already been consumed", 409);
+      }
+      if (current.status !== "active") throw conflict("The challenge is not active");
+      if (new Date(current.expiresAt).getTime() <= this.now().getTime()) {
+        throw new DomainError("CHALLENGE_EXPIRED", "The challenge has expired", 410);
+      }
+      current.status = "consumed";
+      current.consumedAt = this.now().toISOString();
+    });
+
+    const claimToken = this.encryptClaimToken({
+      version: 1,
+      postId: input.postId,
+      reportId: challenge.reportId,
+      challengeId: challenge.id,
+      expiresAt: new Date(this.now().getTime() + 10 * 60 * 1000).toISOString(),
+    });
+    const latest = await this.options.repository.read();
+    const organization = latest.organizations.find(
+      (candidate) => candidate.id === challenge.organizationId,
+    );
+    if (!organization) throw notFound("Organization");
+    return {
+      claimToken,
+      expiresAt: this.decodeClaimToken(claimToken).expiresAt,
+      payout: {
+        tokenAddress: organization.rewardTokenAddress,
+        tokenSymbol: organization.rewardTokenSymbol,
+        amount: this.claimableAmount(input.postId, latest).toString(),
+      },
+    };
+  }
+
+  async payout(input: {
+    postId: string;
+    claimToken: string;
+    rewardAddress: string;
+    transactionHash: string;
+  }) {
+    const claim = this.decodeClaimToken(input.claimToken);
+    if (claim.postId !== input.postId) throw conflict("Claim token is bound to another post");
+    if (new Date(claim.expiresAt).getTime() <= this.now().getTime()) {
+      throw new DomainError("CHALLENGE_EXPIRED", "The verified claim token has expired", 410);
+    }
+    const tokenFingerprint = this.secretHmac(input.claimToken);
+    const reservation = await this.options.repository.transaction((draft) => {
+      const post = draft.posts.find((candidate) => candidate.id === input.postId);
+      if (!post) throw notFound("Post");
+      if (post.payoutState === "closed") {
+        const existing = draft.payouts.find((candidate) => candidate.id === post.payoutId);
+        if (
+          existing &&
+          existing.transactionHash === input.transactionHash &&
+          existing.claimTokenFingerprint === tokenFingerprint
+        ) {
+          return existing;
+        }
+        throw conflict("This post already has a confirmed final payout");
+      }
+      if (post.payoutState === "pending") {
+        const existing = draft.payouts.find((candidate) => candidate.id === post.payoutId);
+        if (
+          existing &&
+          existing.transactionHash === input.transactionHash &&
+          existing.claimTokenFingerprint === tokenFingerprint
+        ) {
+          return existing;
+        }
+        throw conflict("Another payout is already in progress");
+      }
+      const amount = this.claimableAmount(post.id, draft);
+      if (amount <= 0n) throw conflict("No reconciled claimable value is available");
+      const now = this.now().toISOString();
+      const payout: DatabaseState["payouts"][number] = {
+        id: randomUUID(),
+        postId: post.id,
+        transactionHash: input.transactionHash,
+        amount: amount.toString(),
+        status: "pending",
+        reconciled: false,
+        confirmationKind: "chain",
+        claimTokenFingerprint: tokenFingerprint,
+        createdAt: now,
+        updatedAt: now,
+      };
+      draft.payouts.push(payout);
+      post.payoutState = "pending";
+      post.payoutId = payout.id;
+      return payout;
+    });
+    if (reservation.status !== "pending") return this.publicTransfer(reservation);
+
+    let verification;
+    try {
+      const state = await this.options.repository.read();
+      const post = state.posts.find((candidate) => candidate.id === input.postId);
+      if (!post) throw notFound("Post");
+      verification = await this.options.reconciler.reconcile({
+        action: "payout",
+        transactionHash: input.transactionHash,
+        organizationId: post.organizationId,
+        postId: post.id,
+        tokenAmount: reservation.amount,
+        destination: input.rewardAddress,
+      });
+    } catch (error) {
+      await this.markPayout(reservation.id, "reconciliation_failed", false, "chain");
+      throw error;
+    }
+
+    const updated = await this.markPayout(
+      reservation.id,
+      verification.transactionStatus,
+      verification.reconciled,
+      verification.kind,
+    );
+    if (updated.status !== "confirmed" || !updated.reconciled || updated.confirmationKind !== "chain") {
+      throw confirmationError(
+        updated.status === "confirmed" ? "reconciliation_failed" : updated.status,
+        verification.reason,
+      );
+    }
+    return this.publicTransfer(updated);
+  }
+
+  private toPublicPost(post: PostRecord, state: DatabaseState): PublicPostDto {
+    const organization = state.organizations.find((candidate) => candidate.id === post.organizationId);
+    if (!organization) throw new Error("Post organization is missing");
+    const ranking = rankPost({
+      postId: post.id,
+      publishedAt: post.publishedAt,
+      votes: state.votes,
+      tips: state.tips,
+      minimumTip: BigInt(organization.minimumTip),
+    });
+    return {
+      id: post.id,
+      reportId: post.reportId,
+      organizationId: post.organizationId,
+      publicPackage: post.publicPackage,
+      publishedAt: post.publishedAt,
+      confirmationKind: post.confirmationKind,
+      upvotes: ranking.upvotes,
+      downvotes: ranking.downvotes,
+      netVotes: ranking.netVotes,
+      supportScore: Math.round(ranking.supportScore),
+      hotScore: ranking.hotScore,
+      tipsOpen: post.payoutState !== "closed",
+    };
+  }
+
+  private walletId(walletAddress: string): string {
+    return this.secretHmac(`wallet:${walletAddress.toLowerCase()}`);
+  }
+
+  private secretHmac(value: string): string {
+    return createHmac("sha256", this.options.serverSecret).update(value).digest("hex");
+  }
+
+  private claimableAmount(postId: string, state: DatabaseState): bigint {
+    return state.tips.reduce((sum, tip) => {
+      if (
+        tip.postId === postId &&
+        tip.status === "confirmed" &&
+        tip.reconciled &&
+        tip.confirmationKind === "chain"
+      ) {
+        return sum + BigInt(tip.amount);
+      }
+      return sum;
+    }, 0n);
+  }
+
+  private publicTransfer(transfer: { id: string; status: TransferStatus; confirmationKind: "chain" | "demo" }) {
+    return {
+      id: transfer.id,
+      status: transfer.status,
+      confirmationKind: transfer.confirmationKind,
+    };
+  }
+
+  private async markTip(
+    postId: string,
+    transactionHash: string,
+    status: TransferStatus,
+    reconciled: boolean,
+    kind: "chain" | "demo",
+  ) {
+    return this.options.repository.transaction((draft) => {
+      const tip = draft.tips.find(
+        (candidate) => candidate.postId === postId && candidate.transactionHash === transactionHash,
+      );
+      if (!tip) throw notFound("Tip");
+      tip.status = status;
+      tip.reconciled = reconciled;
+      tip.confirmationKind = kind;
+      return tip;
+    });
+  }
+
+  private async markPayout(
+    payoutId: string,
+    status: TransferStatus,
+    reconciled: boolean,
+    kind: "chain" | "demo",
+  ) {
+    return this.options.repository.transaction((draft) => {
+      const payout = draft.payouts.find((candidate) => candidate.id === payoutId);
+      if (!payout) throw notFound("Payout");
+      const post = draft.posts.find((candidate) => candidate.id === payout.postId);
+      if (!post) throw notFound("Post");
+      payout.status = status;
+      payout.reconciled = reconciled;
+      payout.confirmationKind = kind;
+      payout.updatedAt = this.now().toISOString();
+      if (status === "confirmed" && reconciled && kind === "chain") {
+        post.payoutState = "closed";
+      } else {
+        post.payoutState = "open";
+        post.payoutId = undefined;
+      }
+      return payout;
+    });
+  }
+
+  private encryptClaimToken(payload: ClaimTokenPayload): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.tokenKey, iv);
+    const encrypted = Buffer.concat([
+      cipher.update(canonicalJson(payload), "utf8"),
+      cipher.final(),
+    ]);
+    return [iv, encrypted, cipher.getAuthTag()]
+      .map((part) => part.toString("base64url"))
+      .join(".");
+  }
+
+  private decodeClaimToken(token: string): ClaimTokenPayload {
+    try {
+      const [ivEncoded, encryptedEncoded, tagEncoded, extra] = token.split(".");
+      if (!ivEncoded || !encryptedEncoded || !tagEncoded || extra) throw new Error("invalid token");
+      const decipher = createDecipheriv(
+        "aes-256-gcm",
+        this.tokenKey,
+        Buffer.from(ivEncoded, "base64url"),
+      );
+      decipher.setAuthTag(Buffer.from(tagEncoded, "base64url"));
+      const plaintext = Buffer.concat([
+        decipher.update(Buffer.from(encryptedEncoded, "base64url")),
+        decipher.final(),
+      ]).toString("utf8");
+      const value = JSON.parse(plaintext) as ClaimTokenPayload;
+      if (value.version !== 1 || !value.postId || !value.reportId || !value.challengeId || !value.expiresAt) {
+        throw new Error("invalid token payload");
+      }
+      return value;
+    } catch {
+      throw new DomainError("SIGNATURE_FAILURE", "The verified claim token is invalid", 401);
+    }
+  }
+}

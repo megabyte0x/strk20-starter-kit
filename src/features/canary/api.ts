@@ -1,0 +1,257 @@
+import { addrSTRK } from "@/utils/constants";
+import type {
+  Challenge,
+  CiphertextEnvelope,
+  EvidencePayload,
+  Organization,
+  PublicPost,
+  ServiceErrorEnvelope,
+  StoredReport,
+} from "./types";
+
+export class CanaryApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+
+interface RawOrganization {
+  id: string;
+  name: string;
+  slug: string;
+  encryptionPublicKey: string;
+  rewardTokenAddress: string;
+  rewardTokenSymbol: string;
+  minimumTip: string;
+}
+
+interface RawReport {
+  id: string;
+  organizationId: string;
+  reportHash: string;
+  encryptedDigest?: string;
+  authorPublicKey?: string;
+  authorSignature?: { r: string; s: string };
+  envelope: CiphertextEnvelope;
+  storageCid: string;
+  status: string;
+  confirmationKind: "chain" | "demo";
+  createdAt: string;
+  publishedAt?: string;
+  postId?: string;
+}
+
+interface RawPost {
+  id: string;
+  reportId: string;
+  organizationId: string;
+  publicPackage: {
+    title: string;
+    summary: string;
+    body: string;
+    evidence: Array<{ label: string; url?: string; content?: string }>;
+  };
+  publishedAt: string;
+  upvotes: number;
+  downvotes: number;
+  supportScore: number;
+  hotScore: number;
+}
+
+function messageFromEnvelope(value: unknown, fallback: string): { message: string; code?: string } {
+  const envelope = (value ?? {}) as ServiceErrorEnvelope;
+  if (typeof envelope.error === "string") return { message: envelope.error, code: envelope.code };
+  if (envelope.error && typeof envelope.error === "object") {
+    return {
+      message: envelope.error.message ?? fallback,
+      code: envelope.error.code ?? envelope.code,
+    };
+  }
+  return { message: envelope.message ?? fallback, code: envelope.code };
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
+    cache: "no-store",
+  });
+  const value: unknown = await response.json().catch(() => undefined);
+  if (!response.ok) {
+    const parsed = messageFromEnvelope(value, `Request failed (${response.status}).`);
+    throw new CanaryApiError(parsed.message, response.status, parsed.code);
+  }
+  return value as T;
+}
+
+function parseEncryptionJwk(value: string): JsonWebKey {
+  try {
+    const parsed = JSON.parse(value) as JsonWebKey;
+    if (parsed.kty !== "RSA" || !parsed.n || !parsed.e) throw new Error("not an RSA JWK");
+    return parsed;
+  } catch {
+    throw new Error("Organization encryption key is not a valid RSA public JWK.");
+  }
+}
+
+function organization(raw: RawOrganization): Organization {
+  return {
+    id: raw.id,
+    name: raw.name,
+    slug: raw.slug,
+    description: "Public-interest reporting desk with locally decrypted confidential intake.",
+    reportEncryptionPublicKey: parseEncryptionJwk(raw.encryptionPublicKey),
+    supportedToken: {
+      address: raw.rewardTokenAddress || addrSTRK,
+      symbol: raw.rewardTokenSymbol || "STRK",
+      decimals: 18,
+    },
+    rewardPolicy: `Verified claims may receive confirmed reconciled tips. Minimum private tip: ${raw.minimumTip} base units.`,
+    encryptionFingerprint: `${raw.encryptionPublicKey.slice(0, 12)}…${raw.encryptionPublicKey.slice(-8)}`,
+  };
+}
+
+function storedReport(raw: RawReport): StoredReport {
+  return {
+    id: raw.id,
+    organizationId: raw.organizationId,
+    coordinates: raw.storageCid,
+    createdAt: raw.createdAt,
+    status: raw.publishedAt ? "published" : "submitted",
+    reportHash: raw.reportHash,
+    encryptedDigest: raw.encryptedDigest ?? "",
+    canonicalReportHash: raw.reportHash,
+    authorPublicKey: raw.authorPublicKey ?? "",
+    signature: raw.authorSignature ?? { r: "", s: "" },
+    ciphertextEnvelope: raw.envelope,
+  };
+}
+
+function evidenceFromRaw(entry: RawPost["publicPackage"]["evidence"][number]): EvidencePayload {
+  let metadata: Partial<EvidencePayload> = {};
+  if (entry.content) {
+    try {
+      metadata = JSON.parse(entry.content) as Partial<EvidencePayload>;
+    } catch {
+      // Public evidence content may be human-readable rather than metadata JSON.
+    }
+  }
+  return {
+    name: metadata.name ?? entry.label,
+    type: metadata.type ?? (entry.url ? "text/uri-list" : "text/plain"),
+    size: metadata.size ?? entry.content?.length ?? 0,
+    lastModified: metadata.lastModified ?? 0,
+    encoding: "base64",
+    contentBase64: metadata.contentBase64 ?? "",
+  };
+}
+
+function post(raw: RawPost): PublicPost {
+  return {
+    id: raw.id,
+    reportId: raw.reportId,
+    organizationId: raw.organizationId,
+    headline: raw.publicPackage.title,
+    disclosure: raw.publicPackage.body,
+    evidence: raw.publicPackage.evidence.map(evidenceFromRaw),
+    publishedAt: raw.publishedAt,
+    upvotes: raw.upvotes,
+    downvotes: raw.downvotes,
+    supportScore: raw.supportScore,
+    hotRank: raw.hotScore,
+    token: { address: addrSTRK, symbol: "STRK", decimals: 18 },
+  };
+}
+
+export const canaryApi = {
+  organizations: async () => {
+    const response = await request<{ organizations: RawOrganization[] }>("/api/organizations");
+    return { organizations: response.organizations.map(organization) };
+  },
+  reports: async () => {
+    const response = await request<{ reports: RawReport[] }>("/api/reports");
+    return { reports: response.reports.map(storedReport) };
+  },
+  submitReport: async (payload: ReturnType<typeof publicReportPayload>) => {
+    const response = await request<RawReport>("/api/reports", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return { report: storedReport(response) };
+  },
+  publishReport: async (reportId: string, payload: Record<string, unknown>) =>
+    post(await request<RawPost>(`/api/reports/${encodeURIComponent(reportId)}/publish`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    })),
+  feed: async () => {
+    const response = await request<{ posts: RawPost[] }>("/api/feed");
+    return { posts: response.posts.map(post) };
+  },
+  vote: async (postId: string, payload: Record<string, unknown>) =>
+    post(await request<RawPost>(`/api/posts/${encodeURIComponent(postId)}/votes`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    })),
+  reconcileTip: (postId: string, payload: Record<string, unknown>) =>
+    request<{ id: string; status: string; confirmationKind: "chain" | "demo" }>(
+      `/api/posts/${encodeURIComponent(postId)}/tips`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  challenge: async (postId: string) => {
+    const raw = await request<{ id: string; message: string; messageHash: string; expiresAt: string }>(
+      `/api/posts/${encodeURIComponent(postId)}/challenges`,
+      { method: "POST", body: "{}" },
+    );
+    const challenge: Challenge = {
+      ...raw,
+      reportId: "",
+      state: "fresh",
+    };
+    return { challenge };
+  },
+  claim: (postId: string, payload: Record<string, unknown>) =>
+    request<{
+      claimToken: string;
+      expiresAt: string;
+      payout: { tokenAddress: string; tokenSymbol: string; amount: string };
+    }>(`/api/posts/${encodeURIComponent(postId)}/claims`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  payout: (postId: string, payload: Record<string, unknown>) =>
+    request<{ id: string; status: string; confirmationKind: "chain" | "demo" }>(
+      `/api/posts/${encodeURIComponent(postId)}/payouts`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+};
+
+export function publicReportPayload(input: {
+  reportId: string;
+  organizationId: string;
+  reportHash: string;
+  encryptedDigest: string;
+  authorPublicKey: string;
+  authorSignature: { r: string; s: string };
+  commitmentTransactionHash: string;
+  envelope: CiphertextEnvelope;
+}) {
+  return {
+    reportId: input.reportId,
+    organizationId: input.organizationId,
+    reportHash: input.reportHash,
+    encryptedDigest: input.encryptedDigest,
+    authorPublicKey: input.authorPublicKey,
+    authorSignature: input.authorSignature,
+    commitmentTransactionHash: input.commitmentTransactionHash,
+    envelope: input.envelope,
+  };
+}
+
+export function confirmsIrreversibleRelease(value: string, checked: boolean): boolean {
+  return checked && value.trim().toUpperCase() === "PUBLISH";
+}

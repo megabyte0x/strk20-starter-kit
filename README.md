@@ -1,40 +1,72 @@
-# Starknet Privacy Starter Kit
+# Canary
 
-A lean Next.js starter for building privacy dApps on Starknet with [STRK20](https://eprint.iacr.org/2026/474) via `WalletAccountV6` (starknet.js v10). Shield, unshield, privately transfer, read shielded balances, and run an anonymizer (`privacy_invoke`) — all through the user's wallet, never touching a viewing key.
+Canary is a Starknet whistleblower-reward MVP: an author submits an encrypted report, may irreversibly release a signed public package, and later proves control of the committed Stark key before an organization sends one private reward payout. The service never receives user private keys, viewing keys, notes, proofs, author secrets, receipt passwords, or a payout destination before authorship verification.
 
-> Demo defaults (fixed token, fixed amounts, and an *echo* helper that just round-trips) are marked `DEMO` in the code — swap them for your own.
+## Setup
 
-## Quick start
+Requirements: Node.js 20+ and Yarn 1.22.
 
 ```bash
-npm install
-cp .env.example .env.local     # add your Alchemy key
-npm run dev                    # http://localhost:3000
+yarn install
+cp .env.example .env.local
+yarn dev
 ```
 
-Needs a free [Alchemy](https://alchemy.com) Starknet RPC key and a privacy-enabled wallet (Ready) on Sepolia or Mainnet.
+Set `CANARY_SERVER_SECRET` to at least 32 random characters. The checked-in example enables `CANARY_DEMO_MODE=true`; demo commitment and transfer outcomes are returned as `demo_confirmed` with `confirmationKind: "demo"`, never as real chain confirmation. Local state is stored in `.canary/data` using atomic file replacement, and encrypted/public packages use local SHA-256 content-addressed storage.
 
-## What's inside
+Useful gates:
 
-- **Connect** — `get-starknet` v6 discovery + wallet picker, with `eip1193Adapters: []` to stop MetaMask popups → `SelectWallet.tsx`
-- **Actions** — shield / unshield / private transfer / echo / balances via `strk20InvokeTransaction` → `WalletAccountV6Tag.tsx`
-- **Config** — token, RPC providers, helper addresses (all `DEMO`-labelled) → `src/utils/constants.ts`
-- **Anonymizer** — a minimal `privacy_invoke` contract you can deploy from the UI → `cairo/src/lib.cairo`
+```bash
+yarn typecheck
+yarn test
+yarn build
+yarn check
+```
 
-Stack: Next.js 16 · React 19 · TypeScript · starknet.js 10 · zustand. No component framework.
+## Service architecture
 
-## Gotchas worth knowing
+- `src/domain` contains canonical hashing, ranking, signatures, DTOs, and domain records.
+- `src/server/canary-service.ts` enforces report, vote, tip, challenge, claim, and payout transitions.
+- `src/server/file-repository.ts` provides serialized transactions and atomic persistence.
+- `src/server/content-store.ts` stores encrypted envelopes and deliberate public-release packages by content hash.
+- `src/server/adapters.ts` separates visibly local demo outcomes from trusted real commitment/reconciliation services. Non-demo mode fails closed when either service is missing.
+- `src/contracts/canaryCommitment.ts` describes the separately owned helper boundary and exact felt encoding; this app does not deploy or modify Cairo.
 
-- **Placeholders are literal strings.** In the `invoke` action, `"OPEN"`, `"${poolAddress}"`, `"${openNoteIds[0]}"` are substituted by the wallet — never `num.toHex` them. Only real token/amounts get hex-normalized.
-- The echo helper is a **no-op demo** — replace its body with a real action (swap/vault/lend); the `privacy_invoke` shape stays the same. You own the tests and audit.
-- Ready wallet works today (Xverse's Wallet API is landing); the app degrades gracefully for others.
+Exactly one active organization is seeded from non-secret `CANARY_ORGANIZATION_*` and reward-token metadata. `GET /api/reports` exposes encrypted envelopes for local-demo or trusted-organization review; this MVP has no authentication, so that route must not be exposed as a multi-tenant production review API without an authorization layer.
 
-## Deploy
+## API contract
 
-Standard Next.js on [Vercel](https://vercel.com/new) — set `NEXT_PUBLIC_PROVIDER_URL` (and optionally `NEXT_PUBLIC_STRK20_ECHO_HELPER_SEPOLIA`).
+All mutation routes accept same-origin `application/json` and return structured errors under `error.code`.
 
-## Links
+- `GET /api/organizations`
+- `POST /api/reports` — client-generated report ID, encrypted envelope plus its SHA-256 `encryptedDigest`, canonical plaintext `reportHash`, author public key/signature, and commitment transaction hash; the signature is verified before storage
+- `GET /api/reports` — organization-review records including ciphertext envelopes and the committed author public key/signature needed for local package validation; never plaintext, private keys, receipt secrets, or commitment transaction hashes
+- `POST /api/reports/:reportId/publish` — deliberate public package plus committed-author signature
+- `GET /api/feed` — public package, vote aggregates, rounded support score, deterministic Hot score, and tip-open state; never exact tip data
+- `POST /api/posts/:postId/votes` — connected wallet address plus its post-specific Starknet `signMessage` intent; real account-signature verification fails closed when unconfigured
+- `POST /api/posts/:postId/tips` — transaction hash, connected payer wallet address, and exact amount; the address is immediately HMACed and only the HMAC reaches reconciliation/persistence
+- `POST /api/posts/:postId/challenges` — `{}`; returns a random ten-minute bound challenge
+- `POST /api/posts/:postId/claims` — proof of the committed key; returns an opaque claim token and private payout preview
+- `POST /api/posts/:postId/payouts` — opaque claim token, reward address, and transaction hash; the reward address is transient and never persisted or returned publicly
 
-[STRK20 by example](https://strk20-by-example.org/) · [Privacy SDK](https://github.com/starkware-libs/starknet-privacy) · [WalletAccount guide](https://starknet-js.com/docs/next/guides/account/walletAccount/#with-get-starknet-v6)
+The public feed implements:
 
-Bootstrapped from [PhilippeR26/Starknet-WalletAccount](https://github.com/PhilippeR26/Starknet-WalletAccount).
+```text
+netVotes = upvotes - downvotes
+walletTipPoints = min(5, 1 + floor(log2(walletTips / minimumTip)))
+tipBoost = min(25, sum(walletTipPoints))
+supportScore = netVotes + tipBoost
+hotScore = redditHot(supportScore, publishedAt)
+```
+
+Tips are aggregated per HMAC wallet ID before conversion. Below-minimum tips remain claimable but add no ranking points; only chain-confirmed, organization-reconciled tips are claimable or rankable. Exact amounts, totals, payer identities, wallet HMACs, transaction hashes, and payout destinations are absent from public DTOs.
+
+## Privacy boundary
+
+Inside STRK20, private transfers hide the ordinary sender/receiver/token/amount graph from public observers. Deposits and withdrawals, interaction timing, endpoints, wallet/browser/IP metadata, distinctive amounts, information known to Canary or the organization, and authorized disclosure can still correlate or reveal information. Deposit screening is protocol-enforced; self-hosted proving is not a bypass.
+
+The user's wallet owns registration, notes, keys, and proving. Canary asks the wallet to act and consumes transaction hashes; it never reads a viewing key or creates a proof. See the [builder privacy overview](https://strk20-by-example.org/builder-privacy-overview), [starknet.js wiring guide](https://strk20-by-example.org/starknet-wallet-api/starknet-js), and [WalletAccount guide](https://starknet-js.com/docs/next/guides/account/walletAccount/#with-get-starknet-v6).
+
+## Verification status
+
+Automated tests cover canonical hashing, vote invariants, ranking thresholds and caps, DTO redaction, release immutability, challenge binding/expiry/cancellation/replay, payout concurrency, repository isolation, route validation, and adapter fail-closed behavior. Headless tests and local adapters do not prove a real STRK20 private transfer or public-explorer privacy; the pending wallet/network/token/helper/transaction evidence is tracked in [docs/demo-environment.md](docs/demo-environment.md) and [docs/manual-acceptance.md](docs/manual-acceptance.md).

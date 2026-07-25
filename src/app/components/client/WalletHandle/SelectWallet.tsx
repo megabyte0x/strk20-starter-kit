@@ -1,5 +1,5 @@
 "use client";
-import styles from "../../../uni.module.css";
+import styles from "../../../../features/canary/canary.module.css";
 import { useStoreWallet } from "../../Wallet/walletContext";
 import { useFrontendProvider } from "../provider/providerContext";
 import { useEffect, useState } from "react";
@@ -32,6 +32,8 @@ export default function SelectWallet({ variant = "ctaBig" }: { variant?: "nav" |
   const address = useStoreWallet(state => state.address);
 
   const setWalletApi = useStoreWallet(state => state.setWalletApiList);
+  const setConnectionError = useStoreWallet(state => state.setConnectionError);
+  const resetWallet = useStoreWallet(state => state.resetWallet);
 
   const setChain = useStoreWallet(state => state.setChain);
   const setAddressAccount = useStoreWallet(state => state.setAddressAccount);
@@ -62,30 +64,28 @@ export default function SelectWallet({ variant = "ctaBig" }: { variant?: "nav" |
   // Unchanged connection flow: takes the wallet-standard wallet and populates
   // the zustand store with a WalletAccountV6 + account/chain/permissions.
   async function handleSelectedWallet(selectedWallet: WalletWithStarknetFeatures) {
-    setMyWallet(selectedWallet); // zustand
-    console.log("Trying to connect wallet=", selectedWallet);
-    const myWA = await WalletAccountV6.connect(myFrontendProviders[2], selectedWallet);
-    setMyWalletAccount(myWA);
-    console.log("WalletAccount created=", myWA);
+    setMyWallet(selectedWallet);
+    const specs = await walletV6.supportedSpecs(selectedWallet);
+    setWalletApi(specs);
     const result = await walletV6.requestAccounts(selectedWallet);
     if (typeof (result) == "string") {
-      console.log("This Wallet is not compatible.");
-      return;
+      throw new Error("This wallet did not return a Wallet API account.");
     }
-    console.log("Current account addr =", result);
+    if (!result.length) throw new Error("No Starknet account was authorized.");
     if (Array.isArray(result)) {
       const addr = validateAndParseAddress(result[0]);
-      setAddressAccount(addr); // zustand
+      setAddressAccount(addr);
     }
     const isConnectedWallet: boolean = await walletV6.getPermissions(selectedWallet).then((res: any) => (res as WALLET_API.Permission[]).includes(WALLET_API.Permission.ACCOUNTS));
-    setConnected(isConnectedWallet); // zustand
+    setConnected(isConnectedWallet);
     if (isConnectedWallet) {
       const chainId = (await walletV6.requestChainId(selectedWallet)) as string;
       setChain(chainId);
-      setCurrentFrontendProviderIndex(chainId === SNconstants.StarknetChainId.SN_MAIN ? 0 : 2);
-      console.log("change Provider index to :", myFrontendProviderIndex);
+      const providerIndex = chainId === SNconstants.StarknetChainId.SN_MAIN ? 0 : 2;
+      setCurrentFrontendProviderIndex(providerIndex);
+      const myWA = await WalletAccountV6.connect(myFrontendProviders[providerIndex], selectedWallet);
+      setMyWalletAccount(myWA);
     }
-    setWalletApi(await walletV6.supportedSpecs(selectedWallet));
   }
 
   // Open the wallet picker so the user can choose (Ready, Xverse, ...).
@@ -106,10 +106,12 @@ export default function SelectWallet({ variant = "ctaBig" }: { variant?: "nav" |
     setConnecting(true);
     try {
       await handleSelectedWallet(w);
+      setConnectionError("");
       setPickerOpen(false);
     } catch (err: any) {
-      console.log("Wallet connection failed.\n", err);
-      setError(err?.message ?? "Wallet connection failed.");
+      const message = err?.message ?? "Wallet connection failed.";
+      setError(message);
+      setConnectionError(message);
     } finally {
       setConnecting(false);
     }
@@ -167,7 +169,7 @@ export default function SelectWallet({ variant = "ctaBig" }: { variant?: "nav" |
       return (
         <button
           className={styles.addrPill}
-          onClick={() => setConnected(false)}
+          onClick={resetWallet}
           title="Disconnect"
         >
           <span className={styles.addrDot} />

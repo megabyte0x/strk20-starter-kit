@@ -1,0 +1,466 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, test } from "node:test";
+import { sha256Hex } from "@/domain/canonical";
+import { DomainError } from "@/domain/errors";
+import type { CiphertextEnvelope, Organization, StarkSignature } from "@/domain/types";
+import { CanaryService } from "./canary-service";
+import { LocalContentAddressedStore } from "./content-store";
+import { FileRepository } from "./file-repository";
+import type { ChainCommitmentVerifier, Strk20Reconciler, WalletVoteVerifier } from "./ports";
+
+const temporaryDirectories: string[] = [];
+const validSignature: StarkSignature = { r: "0x1", s: "0x1" };
+const validWalletSignature = ["0x1", "0x2"];
+
+afterEach(async () => {
+  await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true })));
+});
+
+async function fixture(options: {
+  now?: () => Date;
+  reconciler?: Strk20Reconciler;
+  commitmentVerifier?: ChainCommitmentVerifier;
+  walletVoteVerifier?: WalletVoteVerifier;
+} = {}) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "canary-test-"));
+  temporaryDirectories.push(directory);
+  const organization: Organization = {
+    id: "org-1",
+    name: "Test Organization",
+    slug: "test-org",
+    encryptionPublicKey: "0x123",
+    rewardTokenAddress: "0x555",
+    rewardTokenSymbol: "TST",
+    minimumTip: "100",
+    active: true,
+    createdAt: "2026-07-25T00:00:00.000Z",
+  };
+  const repository = new FileRepository(path.join(directory, "canary.json"), organization);
+  const commitmentVerifier: ChainCommitmentVerifier = options.commitmentVerifier ?? {
+    async verify() {
+      return { kind: "chain", status: "confirmed" };
+    },
+  };
+  const reconciler: Strk20Reconciler = options.reconciler ?? {
+    async reconcile() {
+      return { kind: "chain", transactionStatus: "confirmed", reconciled: true };
+    },
+  };
+  const service = new CanaryService({
+    repository,
+    contentStore: new LocalContentAddressedStore(path.join(directory, "cas")),
+    commitmentVerifier,
+    reconciler,
+    walletVoteVerifier: options.walletVoteVerifier ?? {
+      async verify() {
+        return { kind: "chain", valid: true };
+      },
+    },
+    serverSecret: "test-secret-with-at-least-thirty-two-characters",
+    chainId: "SN_SEPOLIA",
+    now: options.now,
+    signatureVerifier: (_publicKey, _messageHash, signature) => signature.s === "0x1",
+  });
+  return { directory, organization, repository, service };
+}
+
+async function publishedFixture(options: Parameters<typeof fixture>[0] = {}) {
+  const context = await fixture(options);
+  const envelope: CiphertextEnvelope = {
+    version: "canary-envelope-v1",
+    algorithm: "x25519-xsalsa20-poly1305",
+    ephemeralPublicKey: "base64-public-key",
+    nonce: "base64-nonce",
+    ciphertext: "base64-ciphertext",
+  };
+  const report = await context.service.submitReport({
+    reportId: "report-1",
+    organizationId: context.organization.id,
+    encryptedDigest: sha256Hex(envelope),
+    reportHash: "0x123456",
+    authorPublicKey: "0xabc",
+    authorSignature: validSignature,
+    commitmentTransactionHash: "0x111",
+    envelope,
+  });
+  const post = await context.service.publishReport({
+    reportId: report.id,
+    publicPackage: {
+      title: "Released report",
+      summary: "Summary",
+      body: "Deliberately public body",
+      evidence: [{ label: "Evidence", content: "Deliberately public evidence" }],
+    },
+    signature: validSignature,
+  });
+  return { ...context, envelope, report, post };
+}
+
+function expectDomainCode(code: DomainError["code"]) {
+  return (error: unknown) => error instanceof DomainError && error.code === code;
+}
+
+test("release requires confirmation and becomes immutable immediately", async () => {
+  const { repository, service } = await fixture();
+  await repository.transaction((state) => {
+    state.reports.push({
+      id: "pending-report",
+      organizationId: "org-1",
+      reportHash: "0x123",
+      encryptedDigest: "0x456",
+      authorPublicKey: "0xabc",
+      authorSignature: validSignature,
+      envelope: {
+        version: "canary-envelope-v1",
+        algorithm: "test",
+        ephemeralPublicKey: "public",
+        nonce: "nonce",
+        ciphertext: "ciphertext",
+      },
+      storageCid: "sha256-pending",
+      commitmentTransactionHash: "0x111",
+      confirmationKind: "chain",
+      status: "pending",
+      createdAt: "2026-07-25T00:00:00.000Z",
+    });
+  });
+  await assert.rejects(
+    service.publishReport({
+      reportId: "pending-report",
+      publicPackage: { title: "A", summary: "B", body: "C", evidence: [] },
+      signature: validSignature,
+    }),
+    expectDomainCode("CONFLICT"),
+  );
+
+  const published = await publishedFixture();
+  const same = await published.service.publishReport({
+    reportId: published.report.id,
+    publicPackage: published.post.publicPackage,
+    signature: validSignature,
+  });
+  assert.equal(same.id, published.post.id);
+  await assert.rejects(
+    published.service.publishReport({
+      reportId: published.report.id,
+      publicPackage: { ...published.post.publicPackage, body: "Replaced" },
+      signature: validSignature,
+    }),
+    expectDomainCode("CONFLICT"),
+  );
+});
+
+test("submission keeps encrypted digest separate from the signed canonical report hash", async () => {
+  const { organization, service } = await fixture();
+  const envelope: CiphertextEnvelope = {
+    version: "canary-envelope-v1",
+    algorithm: "test",
+    ephemeralPublicKey: "public",
+    nonce: "nonce",
+    ciphertext: "encrypted",
+  };
+  await assert.rejects(
+    service.submitReport({
+      reportId: "digest-mismatch",
+      organizationId: organization.id,
+      encryptedDigest: "0xdead",
+      reportHash: "0x987",
+      authorPublicKey: "0xabc",
+      authorSignature: validSignature,
+      commitmentTransactionHash: "0x111",
+      envelope,
+    }),
+    expectDomainCode("MALFORMED_INPUT"),
+  );
+  const report = await service.submitReport({
+    reportId: "hashes-separated",
+    organizationId: organization.id,
+    encryptedDigest: sha256Hex(envelope),
+    reportHash: "0x987",
+    authorPublicKey: "0xabc",
+    authorSignature: validSignature,
+    commitmentTransactionHash: "0x111",
+    envelope,
+  });
+  assert.equal(report.encryptedDigest, sha256Hex(envelope));
+  assert.equal(report.reportHash, "0x987");
+  assert.notEqual(report.encryptedDigest, report.reportHash);
+});
+
+test("submission rejects an invalid authorship signature before persistence", async () => {
+  const { organization, service } = await fixture();
+  const envelope: CiphertextEnvelope = {
+    version: "canary-envelope-v1",
+    algorithm: "test",
+    ephemeralPublicKey: "public",
+    nonce: "nonce",
+    ciphertext: "encrypted",
+  };
+  await assert.rejects(
+    service.submitReport({
+      reportId: "invalid-authorship",
+      organizationId: organization.id,
+      encryptedDigest: sha256Hex(envelope),
+      reportHash: "0x987",
+      authorPublicKey: "0xabc",
+      authorSignature: { r: "0x1", s: "0xbad" },
+      commitmentTransactionHash: "0x111",
+      envelope,
+    }),
+    expectDomainCode("SIGNATURE_FAILURE"),
+  );
+  assert.equal((await service.listReports()).length, 0);
+});
+
+test("vote create, retry, direction change, and clear adjust aggregates exactly once", async () => {
+  let verifiedIntent: Parameters<WalletVoteVerifier["verify"]>[0] | undefined;
+  const { service, post } = await publishedFixture({
+    walletVoteVerifier: {
+      async verify(input) {
+        verifiedIntent = input;
+        return { kind: "chain", valid: true };
+      },
+    },
+  });
+  const first = await service.vote({
+    postId: post.id,
+    walletAddress: "0x999",
+    direction: "up",
+    intentId: "vote-1",
+    signature: validWalletSignature,
+  });
+  assert.deepEqual([first.upvotes, first.downvotes, first.netVotes], [1, 0, 1]);
+  assert.deepEqual(verifiedIntent?.typedData.message, {
+    postId: post.id,
+    direction: "up",
+    intentId: "vote-1",
+  });
+  assert.equal(verifiedIntent?.walletAddress, "0x999");
+  assert.deepEqual(verifiedIntent?.signature, validWalletSignature);
+  const retry = await service.vote({
+    postId: post.id,
+    walletAddress: "0x999",
+    direction: "up",
+    intentId: "vote-1",
+    signature: validWalletSignature,
+  });
+  assert.deepEqual([retry.upvotes, retry.downvotes, retry.netVotes], [1, 0, 1]);
+  const changed = await service.vote({
+    postId: post.id,
+    walletAddress: "0x999",
+    direction: "down",
+    intentId: "vote-2",
+    signature: validWalletSignature,
+  });
+  assert.deepEqual([changed.upvotes, changed.downvotes, changed.netVotes], [0, 1, -1]);
+  const cleared = await service.vote({
+    postId: post.id,
+    walletAddress: "0x999",
+    direction: "none",
+    intentId: "vote-3",
+    signature: validWalletSignature,
+  });
+  assert.deepEqual([cleared.upvotes, cleared.downvotes, cleared.netVotes], [0, 0, 0]);
+});
+
+test("claim challenges reject modified bindings, expiry, cancellation, and replay", async () => {
+  let now = new Date("2026-07-25T12:00:00.000Z");
+  const { service, post, report } = await publishedFixture({ now: () => now });
+
+  const modified = await service.createChallenge(post.id);
+  await assert.rejects(
+    service.claim({
+      postId: post.id,
+      challengeId: modified.id,
+      reportHash: "0xdead",
+      authorPublicKey: "0xabc",
+      signature: validSignature,
+    }),
+    expectDomainCode("SIGNATURE_FAILURE"),
+  );
+  await assert.rejects(
+    service.claim({
+      postId: post.id,
+      challengeId: modified.id,
+      reportHash: report.reportHash,
+      authorPublicKey: "0xbad",
+      signature: validSignature,
+    }),
+    expectDomainCode("SIGNATURE_FAILURE"),
+  );
+
+  const cancelled = await service.createChallenge(post.id);
+  await service.cancelChallenge(cancelled.id);
+  await assert.rejects(
+    service.claim({
+      postId: post.id,
+      challengeId: cancelled.id,
+      reportHash: report.reportHash,
+      authorPublicKey: "0xabc",
+      signature: validSignature,
+    }),
+    expectDomainCode("CONFLICT"),
+  );
+
+  const expired = await service.createChallenge(post.id);
+  now = new Date("2026-07-25T12:10:00.001Z");
+  await assert.rejects(
+    service.claim({
+      postId: post.id,
+      challengeId: expired.id,
+      reportHash: report.reportHash,
+      authorPublicKey: "0xabc",
+      signature: validSignature,
+    }),
+    expectDomainCode("CHALLENGE_EXPIRED"),
+  );
+
+  now = new Date("2026-07-25T12:11:00.000Z");
+  const valid = await service.createChallenge(post.id);
+  const claim = await service.claim({
+    postId: post.id,
+    challengeId: valid.id,
+    reportHash: report.reportHash,
+    authorPublicKey: "0xabc",
+    signature: validSignature,
+  });
+  assert.ok(claim.claimToken.length > 40);
+  await assert.rejects(
+    service.claim({
+      postId: post.id,
+      challengeId: valid.id,
+      reportHash: report.reportHash,
+      authorPublicKey: "0xabc",
+      signature: validSignature,
+    }),
+    expectDomainCode("CHALLENGE_CONSUMED"),
+  );
+});
+
+test("public DTOs redact voter, tip, payout, destination, and secret fields", async () => {
+  const { service, repository, post, report } = await publishedFixture();
+  await service.vote({
+    postId: post.id,
+    walletAddress: "0x999",
+    direction: "up",
+    intentId: "redaction-vote",
+    signature: validWalletSignature,
+  });
+  await service.tip({
+    postId: post.id,
+    payerWalletAddress: "0x888",
+    amount: "100",
+    transactionHash: "0x222",
+  });
+  await repository.transaction((state) => {
+    state.tips.push(
+      {
+        id: "failed-tip",
+        postId: post.id,
+        walletId: "internal-failed-wallet-hmac",
+        amount: "900",
+        transactionHash: "0x224",
+        status: "failed",
+        reconciled: false,
+        confirmationKind: "chain",
+        createdAt: "2026-07-25T00:00:00.000Z",
+      },
+      {
+        id: "unreconciled-tip",
+        postId: post.id,
+        walletId: "internal-unreconciled-wallet-hmac",
+        amount: "800",
+        transactionHash: "0x225",
+        status: "confirmed",
+        reconciled: false,
+        confirmationKind: "chain",
+        createdAt: "2026-07-25T00:00:00.000Z",
+      },
+    );
+  });
+  const challenge = await service.createChallenge(post.id);
+  const claim = await service.claim({
+    postId: post.id,
+    challengeId: challenge.id,
+    reportHash: report.reportHash,
+    authorPublicKey: "0xabc",
+    signature: validSignature,
+  });
+  assert.deepEqual(claim.payout, {
+    tokenAddress: "0x555",
+    tokenSymbol: "TST",
+    amount: "100",
+  });
+  await service.payout({
+    postId: post.id,
+    claimToken: claim.claimToken,
+    rewardAddress: "0x777",
+    transactionHash: "0x333",
+  });
+
+  const publicJson = JSON.stringify(await service.listFeed());
+  for (const forbidden of ["walletId", "transactionHash", "claimToken", "rewardAddress", "0x777", "0x888", "0x999", '"amount"', "failed-tip", "unreconciled-tip"]) {
+    assert.equal(publicJson.includes(forbidden), false, forbidden);
+  }
+  const persisted = JSON.stringify(await repository.read());
+  assert.equal(persisted.includes("0x777"), false, "reward destination must not persist");
+  assert.equal(persisted.includes("test-secret-with"), false, "server secret must not persist");
+});
+
+test("first concurrent confirmed payout wins, retries are idempotent, and tips close", async () => {
+  const delayedReconciler: Strk20Reconciler = {
+    async reconcile(input) {
+      if (input.action === "payout") await new Promise((resolve) => setTimeout(resolve, 25));
+      return { kind: "chain", transactionStatus: "confirmed", reconciled: true };
+    },
+  };
+  const { service, post, report } = await publishedFixture({ reconciler: delayedReconciler });
+  await service.tip({
+    postId: post.id,
+    payerWalletAddress: "0x888",
+    amount: "100",
+    transactionHash: "0x222",
+  });
+  const challenge = await service.createChallenge(post.id);
+  const claim = await service.claim({
+    postId: post.id,
+    challengeId: challenge.id,
+    reportHash: report.reportHash,
+    authorPublicKey: "0xabc",
+    signature: validSignature,
+  });
+  const results = await Promise.allSettled([
+    service.payout({ postId: post.id, claimToken: claim.claimToken, rewardAddress: "0x777", transactionHash: "0x333" }),
+    service.payout({ postId: post.id, claimToken: claim.claimToken, rewardAddress: "0x777", transactionHash: "0x444" }),
+  ]);
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  assert.equal(results.filter((result) => result.status === "rejected").length, 1);
+  const winnerHash = results[0].status === "fulfilled" ? "0x333" : "0x444";
+  const retry = await service.payout({
+    postId: post.id,
+    claimToken: claim.claimToken,
+    rewardAddress: "0x777",
+    transactionHash: winnerHash,
+  });
+  assert.equal(retry.status, "confirmed");
+  await assert.rejects(
+    service.tip({
+      postId: post.id,
+      payerWalletAddress: "0x888",
+      amount: "100",
+      transactionHash: "0x555",
+    }),
+    expectDomainCode("TIPS_CLOSED"),
+  );
+});
+
+test("separate temporary repositories do not share records", async () => {
+  const first = await publishedFixture();
+  const second = await fixture();
+  assert.equal((await first.service.listReports()).length, 1);
+  assert.equal((await second.service.listReports()).length, 0);
+  assert.equal((await second.service.listFeed()).length, 0);
+});

@@ -8,13 +8,13 @@ import { type WalletWithStarknetFeatures } from "@starknet-io/get-starknet-walle
 
 export interface WalletState {
     StarknetWalletObject: WalletWithStarknetFeatures | undefined,
-    setMyStarknetWalletObject: (wallet: WalletWithStarknetFeatures) => void,
+    setMyStarknetWalletObject: (wallet: WalletWithStarknetFeatures | undefined) => void,
     address: string,
     setAddressAccount: (address: string) => void,
     chain: string,
     setChain: (chain: string) => void,
     myWalletAccount: WalletAccountV6|undefined;
-    setMyWalletAccount: (myWAccount:WalletAccountV6)=>void;
+    setMyWalletAccount: (myWAccount:WalletAccountV6 | undefined)=>void;
     account: AccountInterface | undefined,
     setAccount: (account: AccountInterface) => void,
     provider: ProviderInterface | undefined,
@@ -27,18 +27,21 @@ export interface WalletState {
     setWalletApiList: (version: string[]) => void,
     selectedApiVersion: string,
     setSelectedApiVersion: (version: string) => void,
+    connectionError: string,
+    setConnectionError: (message: string) => void,
+    resetWallet: () => void,
 
 }
 
 export const useStoreWallet = create<WalletState>()(set => ({
     StarknetWalletObject: undefined,
-    setMyStarknetWalletObject: (wallet: WalletWithStarknetFeatures) => { set(state => ({ StarknetWalletObject: wallet })) },
+    setMyStarknetWalletObject: (wallet: WalletWithStarknetFeatures | undefined) => { set({ StarknetWalletObject: wallet }) },
     address: "",
     setAddressAccount: (address: string) => { set(state => ({ address })) },
     chain: "",
     setChain: (chain: string) => { set(state => ({ chain: chain })) },
     myWalletAccount: undefined,
-    setMyWalletAccount: (myWAccount: WalletAccountV6) => { set(state => ({ myWalletAccount: myWAccount })) },
+    setMyWalletAccount: (myWAccount: WalletAccountV6 | undefined) => { set({ myWalletAccount: myWAccount }) },
     account: undefined,
     setAccount: (account: AccountInterface) => { set(state => ({ account })) },
     provider: undefined,
@@ -51,4 +54,18 @@ export const useStoreWallet = create<WalletState>()(set => ({
     setWalletApiList: (walletApi: string[]) => { set(state => ({ walletApiList: walletApi })) },
     selectedApiVersion: "default",
     setSelectedApiVersion: (selectedApiVersion: string) => { set(state => ({ selectedApiVersion })) },
+    connectionError: "",
+    setConnectionError: (connectionError: string) => set({ connectionError }),
+    resetWallet: () => set({
+        StarknetWalletObject: undefined,
+        address: "",
+        chain: "",
+        myWalletAccount: undefined,
+        account: undefined,
+        provider: undefined,
+        isConnected: false,
+        walletApiList: [],
+        selectedApiVersion: "default",
+        connectionError: "",
+    }),
     }));

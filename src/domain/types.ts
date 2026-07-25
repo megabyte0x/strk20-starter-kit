@@ -1,0 +1,184 @@
+export type ConfirmationKind = "chain" | "demo";
+export type ReportStatus = "pending" | "confirmed" | "demo_confirmed" | "failed";
+export type VoteDirection = "up" | "down" | "none";
+export type TransferStatus =
+  | "pending"
+  | "confirmed"
+  | "demo_confirmed"
+  | "failed"
+  | "rejected"
+  | "timed_out"
+  | "reverted"
+  | "reconciliation_failed";
+
+export interface CiphertextEnvelope {
+  version: "canary-envelope-v1";
+  algorithm: string;
+  ephemeralPublicKey: string;
+  nonce: string;
+  ciphertext: string;
+}
+
+export interface PublicEvidence {
+  label: string;
+  url?: string;
+  content?: string;
+}
+
+export interface PublicReportPackage {
+  title: string;
+  summary: string;
+  body: string;
+  evidence: PublicEvidence[];
+}
+
+export interface Organization {
+  id: string;
+  name: string;
+  slug: string;
+  encryptionPublicKey: string;
+  rewardTokenAddress: string;
+  rewardTokenSymbol: string;
+  minimumTip: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface ReportRecord {
+  id: string;
+  organizationId: string;
+  reportHash: string;
+  encryptedDigest: string;
+  authorPublicKey: string;
+  authorSignature: StarkSignature;
+  envelope: CiphertextEnvelope;
+  storageCid: string;
+  commitmentTransactionHash: string;
+  confirmationKind: ConfirmationKind;
+  status: ReportStatus;
+  createdAt: string;
+  publishedAt?: string;
+  postId?: string;
+}
+
+export interface PostRecord {
+  id: string;
+  reportId: string;
+  organizationId: string;
+  publicPackage: PublicReportPackage;
+  publicPackageCid: string;
+  publishedAt: string;
+  confirmationKind: ConfirmationKind;
+  payoutState: "open" | "pending" | "closed";
+  payoutId?: string;
+}
+
+export interface VoteRecord {
+  postId: string;
+  walletId: string;
+  direction: VoteDirection;
+  intentHash: string;
+  verificationKind: ConfirmationKind;
+  updatedAt: string;
+}
+
+export interface TipRecord {
+  id: string;
+  postId: string;
+  walletId: string;
+  amount: string;
+  transactionHash: string;
+  status: TransferStatus;
+  reconciled: boolean;
+  confirmationKind: ConfirmationKind;
+  createdAt: string;
+}
+
+export interface ChallengeRecord {
+  id: string;
+  postId: string;
+  reportId: string;
+  organizationId: string;
+  reportHash: string;
+  authorPublicKey: string;
+  chainId: string;
+  nonce: string;
+  message: string;
+  messageHash: string;
+  expiresAt: string;
+  status: "active" | "cancelled" | "consumed";
+  createdAt: string;
+  consumedAt?: string;
+}
+
+export interface PayoutRecord {
+  id: string;
+  postId: string;
+  transactionHash: string;
+  amount: string;
+  status: TransferStatus;
+  reconciled: boolean;
+  confirmationKind: ConfirmationKind;
+  claimTokenFingerprint: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DatabaseState {
+  schemaVersion: 1;
+  organizations: Organization[];
+  reports: ReportRecord[];
+  posts: PostRecord[];
+  votes: VoteRecord[];
+  tips: TipRecord[];
+  challenges: ChallengeRecord[];
+  payouts: PayoutRecord[];
+}
+
+export interface StarkSignature {
+  r: string;
+  s: string;
+}
+
+export type WalletSignature = string[];
+
+export interface PublicOrganizationDto {
+  id: string;
+  name: string;
+  slug: string;
+  encryptionPublicKey: string;
+  rewardTokenAddress: string;
+  rewardTokenSymbol: string;
+  minimumTip: string;
+}
+
+export interface PublicReportDto {
+  id: string;
+  organizationId: string;
+  reportHash: string;
+  encryptedDigest: string;
+  authorPublicKey: string;
+  authorSignature: StarkSignature;
+  envelope: CiphertextEnvelope;
+  storageCid: string;
+  status: ReportStatus;
+  confirmationKind: ConfirmationKind;
+  createdAt: string;
+  publishedAt?: string;
+  postId?: string;
+}
+
+export interface PublicPostDto {
+  id: string;
+  reportId: string;
+  organizationId: string;
+  publicPackage: PublicReportPackage;
+  publishedAt: string;
+  confirmationKind: ConfirmationKind;
+  upvotes: number;
+  downvotes: number;
+  netVotes: number;
+  supportScore: number;
+  hotScore: number;
+  tipsOpen: boolean;
+}

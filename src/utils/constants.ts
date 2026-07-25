@@ -43,3 +43,15 @@ export function echoHelperForIndex(index: number): string {
 // Frontend provider indices where the STRK20 privacy pool is available, mapped to a
 // display name. Used to gate the WalletAccountV6 STRK20 actions.
 export const Strk20Networks: Record<number, string> = { 0: "MAINNET", 2: "SEPOLIA" };
+
+// Canary keeps every network-facing address explicit. A missing value disables
+// the corresponding real-wallet action; the UI never falls back to a public
+// ERC-20 transfer or labels a demo result as confirmed.
+export const canaryTipPoolAddress = process.env.NEXT_PUBLIC_CANARY_TIP_POOL_ADDRESS ?? "";
+export const canaryCommitmentHelperAddress =
+    process.env.NEXT_PUBLIC_CANARY_COMMITMENT_HELPER_ADDRESS ?? "";
+
+export const canaryExplorerBase: Record<number, string> = {
+    0: "https://voyager.online",
+    2: "https://sepolia.voyager.online",
+};
