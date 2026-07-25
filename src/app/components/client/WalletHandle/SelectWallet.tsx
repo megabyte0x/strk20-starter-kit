@@ -73,7 +73,10 @@ export default function SelectWallet({ variant = "ctaBig" }: { variant?: "nav" |
       synchronizing = true;
       void (async () => {
         try {
-          const providerIndex = providerIndexForChain(snapshot.chain) ?? 2;
+          const providerIndex = providerIndexForChain(snapshot.chain);
+          if (providerIndex === undefined) {
+            throw new Error("Canary currently supports Starknet Sepolia only. Switch networks and reconnect.");
+          }
           const account = await WalletAccountV6.connectSilent(
             myFrontendProviders[providerIndex],
             selectedWallet,
@@ -134,11 +137,12 @@ export default function SelectWallet({ variant = "ctaBig" }: { variant?: "nav" |
     const initialAccount = await WalletAccountV6.connect(myFrontendProviders[2], selectedWallet);
     if (!initialAccount.address) throw new Error("No Starknet account was authorized.");
     const chain = String(await walletV6.requestChainId(selectedWallet));
-    const providerIndex = providerIndexForChain(chain) ?? 2;
-    const account = providerIndex === 2
-      ? initialAccount
-      : await WalletAccountV6.connectSilent(myFrontendProviders[providerIndex], selectedWallet);
-    if (account !== initialAccount) initialAccount.unsubscribeChange();
+    const providerIndex = providerIndexForChain(chain);
+    if (providerIndex === undefined) {
+      initialAccount.unsubscribeChange();
+      throw new Error("Canary currently supports Starknet Sepolia only. Switch networks and reconnect.");
+    }
+    const account = initialAccount;
     if (!account.address) throw new Error("No Starknet account was authorized.");
     const versions = await readWalletApiVersions(selectedWallet);
     setCurrentFrontendProviderIndex(providerIndex);
@@ -197,9 +201,7 @@ export default function SelectWallet({ variant = "ctaBig" }: { variant?: "nav" |
 
   const shortAddr = address ? `${address.slice(0, 6)}…${address.slice(-4)}` : "";
   const connectedProviderIndex = providerIndexForChain(chain);
-  const networkLabel = connectedProviderIndex === 0
-    ? "MAINNET"
-    : connectedProviderIndex === 2
+  const networkLabel = connectedProviderIndex === 2
       ? "SEPOLIA"
       : "UNSUPPORTED NETWORK";
   const privacySupported = supportsWalletApi(walletApiList);

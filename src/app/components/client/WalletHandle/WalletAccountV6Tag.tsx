@@ -151,7 +151,7 @@ export default function WalletAccountV6Tag() {
   const chain = useStoreWallet((state) => state.chain);
   const [chainIdWA, setChainIdWA] = useState<string>(chain);
 
-  // STRK20 privacy pool is available on Mainnet (index 0) and Sepolia (index 2).
+  // Canary enables STRK20 actions on Sepolia (index 2) only.
   const networkName = constants.Strk20Networks[myFrontendProviderIndex];
   const isStrk20Network = networkName !== undefined;
   // Echo-invoke helper is deployed per-network ("0x0" = not deployed on this one).
@@ -540,7 +540,7 @@ export default function WalletAccountV6Tag() {
 
       {!isStrk20Network && (
         <div className={styles.warn}>
-          STRK20 actions require Mainnet or Sepolia - switch your wallet network.
+          STRK20 actions require Starknet Sepolia - switch your wallet network.
         </div>
       )}
 

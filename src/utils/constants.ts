@@ -6,9 +6,9 @@ import { ProviderInterface, RpcProvider } from "starknet";
 // moves privately (STRK on Starknet here).
 export const addrSTRK = "0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d";
 
-// Frontend RPC providers, indexed. The STRK20 privacy pool lives on Mainnet (0)
-// and Sepolia (2); index 1 is a spare public testnet endpoint. NEXT_PUBLIC_PROVIDER_URL
-// is your Alchemy key (see .env.example).
+// Frontend RPC providers, indexed. Canary operates on Sepolia (2) only;
+// other entries remain for starter compatibility and must not be used for STRK20 actions.
+// NEXT_PUBLIC_PROVIDER_URL is your Alchemy key (see .env.example).
 export const myFrontendProviders: ProviderInterface[] = [
     new RpcProvider({ nodeUrl: "https://starknet-mainnet.g.alchemy.com/starknet/version/rpc/v0_10/" + process.env.NEXT_PUBLIC_PROVIDER_URL }),
     new RpcProvider({ nodeUrl: "https://starknet-testnet.public.blastapi.io/rpc/v0_7" }),
@@ -40,9 +40,8 @@ export function echoHelperForIndex(index: number): string {
     return "0x0";
 }
 
-// Frontend provider indices where the STRK20 privacy pool is available, mapped to a
-// display name. Used to gate the WalletAccountV6 STRK20 actions.
-export const Strk20Networks: Record<number, string> = { 0: "MAINNET", 2: "SEPOLIA" };
+// The app's sole STRK20 network. Used to gate WalletAccountV6 STRK20 actions.
+export const Strk20Networks: Record<number, string> = { 2: "SEPOLIA" };
 
 // Canary keeps every network-facing address explicit. A missing value disables
 // the corresponding real-wallet action; the UI never falls back to a public

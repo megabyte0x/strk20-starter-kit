@@ -52,7 +52,7 @@ test("report commitment actions preserve wallet-substituted literal placeholders
   }
 });
 
-test("wallet vote typed data binds post, intent, direction, and active chain", async () => {
+test("wallet vote typed data binds post, intent, direction, and Sepolia", async () => {
   let captured: any;
   const account = {
     signMessage: async (typedData: unknown) => {
@@ -64,9 +64,8 @@ test("wallet vote typed data binds post, intent, direction, and active chain", a
     postId: "post-1",
     direction: "down",
     intentId: "intent-1",
-    chain: snConstants.StarknetChainId.SN_MAIN,
   }), ["0x1", "0x2"]);
-  assert.equal(captured.domain.chainId, "SN_MAIN");
+  assert.equal(captured.domain.chainId, "SN_SEPOLIA");
   assert.deepEqual(captured.message, {
     postId: "post-1",
     direction: "down",

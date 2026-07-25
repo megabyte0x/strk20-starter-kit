@@ -3,8 +3,8 @@ import test from "node:test";
 import { constants as snConstants } from "starknet";
 import { providerIndexForChain, walletChangeSnapshot } from "./session";
 
-test("provider selection accepts only the two STRK20 networks", () => {
-  assert.equal(providerIndexForChain(snConstants.StarknetChainId.SN_MAIN), 0);
+test("provider selection accepts Sepolia only", () => {
+  assert.equal(providerIndexForChain(snConstants.StarknetChainId.SN_MAIN), undefined);
   assert.equal(providerIndexForChain(snConstants.StarknetChainId.SN_SEPOLIA), 2);
   assert.equal(providerIndexForChain("0x123"), undefined);
 });

@@ -15,7 +15,7 @@ export type WalletGateCode =
   | "missing_config";
 
 export type WalletGate =
-  | { ready: true; providerIndex: 0 | 2; network: "MAINNET" | "SEPOLIA" }
+  | { ready: true; providerIndex: 2; network: "SEPOLIA" }
   | { ready: false; code: WalletGateCode; message: string };
 
 export type Strk20FailureCode =
@@ -68,7 +68,7 @@ export function walletGate(input: {
     return {
       ready: false,
       code: "wrong_network",
-      message: "Switch the wallet to Starknet Mainnet or Sepolia.",
+      message: "Switch the wallet to Starknet Sepolia.",
     };
   }
   if (input.requiredAddress && !/^0x[0-9a-f]+$/i.test(input.requiredAddress)) {
@@ -81,7 +81,7 @@ export function walletGate(input: {
   return {
     ready: true,
     providerIndex,
-    network: providerIndex === 0 ? "MAINNET" : "SEPOLIA",
+    network: "SEPOLIA",
   };
 }
 
@@ -276,15 +276,13 @@ export async function submitReportCommitment(input: {
 
 export async function signVote(
   account: WalletAccountV6,
-  input: { postId: string; direction: "up" | "down"; intentId: string; chain: string },
+  input: { postId: string; direction: "up" | "down"; intentId: string },
 ) {
-  const chainId =
-    input.chain === snConstants.StarknetChainId.SN_MAIN ? "SN_MAIN" : "SN_SEPOLIA";
   const typedData: TypedData = {
     domain: {
       name: "Canary",
       version: "1",
-      chainId,
+      chainId: "SN_SEPOLIA",
       revision: "1",
     },
     primaryType: "Vote",

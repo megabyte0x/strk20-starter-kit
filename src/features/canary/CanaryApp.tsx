@@ -592,7 +592,6 @@ export default function CanaryApp() {
         postId: activePost.id,
         direction,
         intentId,
-        chain: walletChain,
       }));
       const response = await canaryApi.vote(activePost.id, {
         walletAddress,

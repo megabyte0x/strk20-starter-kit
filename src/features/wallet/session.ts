@@ -2,7 +2,7 @@ import type { StandardEventsChangeProperties } from "@starknet-io/get-starknet-w
 import { getStarknetChainId } from "@starknet-io/get-starknet-wallet-standard/chains";
 import { constants as snConstants } from "starknet";
 
-export type SupportedProviderIndex = 0 | 2;
+export type SupportedProviderIndex = 2;
 
 export type WalletChangeSnapshot = {
   address: string;
@@ -10,7 +10,6 @@ export type WalletChangeSnapshot = {
 };
 
 export function providerIndexForChain(chain: string): SupportedProviderIndex | undefined {
-  if (chain === snConstants.StarknetChainId.SN_MAIN) return 0;
   if (chain === snConstants.StarknetChainId.SN_SEPOLIA) return 2;
   return undefined;
 }
