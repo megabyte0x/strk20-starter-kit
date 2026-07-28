@@ -1,4 +1,5 @@
 pub mod commitment;
+pub mod publication;
 
 use starknet::ContractAddress;
 
