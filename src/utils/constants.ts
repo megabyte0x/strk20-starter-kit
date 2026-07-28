@@ -1,4 +1,5 @@
 import { ProviderInterface, RpcProvider } from "starknet";
+import { CANARY_SEPOLIA_STRK20_LANE } from "@/contracts/canaryCommitment";
 
 // ─── Example config — swap these for your own token / pool / helper ─────────
 
@@ -9,10 +10,18 @@ export const addrSTRK = "0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab0720185
 // Frontend RPC providers, indexed. Canary operates on Sepolia (2) only;
 // other entries remain for starter compatibility and must not be used for STRK20 actions.
 // NEXT_PUBLIC_PROVIDER_URL is your Alchemy key (see .env.example).
+const alchemyKey = process.env.NEXT_PUBLIC_PROVIDER_URL;
+// The .env.example placeholder must not reach a request URL — receipts and
+// commitment-event recovery on Sepolia need a node that actually answers.
+const hasAlchemyKey = Boolean(alchemyKey) && alchemyKey !== "your_alchemy_key_here";
 export const myFrontendProviders: ProviderInterface[] = [
-    new RpcProvider({ nodeUrl: "https://starknet-mainnet.g.alchemy.com/starknet/version/rpc/v0_10/" + process.env.NEXT_PUBLIC_PROVIDER_URL }),
+    new RpcProvider({ nodeUrl: "https://starknet-mainnet.g.alchemy.com/starknet/version/rpc/v0_10/" + alchemyKey }),
     new RpcProvider({ nodeUrl: "https://starknet-testnet.public.blastapi.io/rpc/v0_7" }),
-    new RpcProvider({ nodeUrl: "https://starknet-sepolia.g.alchemy.com/starknet/version/rpc/v0_10/" + process.env.NEXT_PUBLIC_PROVIDER_URL })];
+    new RpcProvider({
+        nodeUrl: hasAlchemyKey
+            ? "https://starknet-sepolia.g.alchemy.com/starknet/version/rpc/v0_10/" + alchemyKey
+            : "https://starknet-sepolia-rpc.publicnode.com",
+    })];
 
 // ─── Example anonymizer (echo helper) ───────────────────────────────────────
 // DEMO CONTRACT: StrkInvokeHelper (cairo/src/lib.cairo) just round-trips STRK
@@ -48,7 +57,11 @@ export const Strk20Networks: Record<number, string> = { 2: "SEPOLIA" };
 // ERC-20 transfer or labels a demo result as confirmed.
 export const canaryTipPoolAddress = process.env.NEXT_PUBLIC_CANARY_TIP_POOL_ADDRESS ?? "";
 export const canaryCommitmentHelperAddress =
-    process.env.NEXT_PUBLIC_CANARY_COMMITMENT_HELPER_ADDRESS ?? "";
+    process.env.NEXT_PUBLIC_CANARY_COMMITMENT_HELPER_ADDRESS
+    ?? CANARY_SEPOLIA_STRK20_LANE.helperAddress;
+export const canaryStrk20PrivacyPoolAddress =
+    process.env.NEXT_PUBLIC_CANARY_STRK20_POOL_ADDRESS
+    ?? CANARY_SEPOLIA_STRK20_LANE.poolAddress;
 
 export const canaryExplorerBase: Record<number, string> = {
     0: "https://voyager.online",

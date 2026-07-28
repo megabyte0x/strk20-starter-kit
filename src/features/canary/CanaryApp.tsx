@@ -6,6 +6,7 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { num } from "starknet";
 import SelectWallet from "@/app/components/client/WalletHandle/SelectWallet";
 import { useStoreWallet } from "@/app/components/Wallet/walletContext";
+import { CANARY_SEPOLIA_STRK20_LANE } from "@/contracts/canaryCommitment";
 import {
   addrSTRK,
   canaryCommitmentHelperAddress,
@@ -177,6 +178,17 @@ function Notice({ tone = "note", children }: { tone?: "note" | "danger" | "succe
   return <div className={`${styles.notice} ${styles[`notice_${tone}`]}`}>{children}</div>;
 }
 
+function PublicDemoHelperNotice() {
+  return (
+    <Notice tone="note">
+      <b>Sepolia STRK20 commitment lane is configured.</b>{" "}
+      Local Canary submissions remain local-only until a connected privacy wallet completes the flow. {" "}
+      <a href={CANARY_SEPOLIA_STRK20_LANE.poolExplorerUrl} target="_blank" rel="noreferrer">View pool</a>{" · "}
+      <a href={CANARY_SEPOLIA_STRK20_LANE.helperExplorerUrl} target="_blank" rel="noreferrer">view Canary helper</a>.
+    </Notice>
+  );
+}
+
 function SectionTitle({ kicker, title, deck, focusTarget = false }: { kicker: string; title: string; deck: string; focusTarget?: boolean }) {
   return (
     <header className={styles.sectionHeader}>
@@ -224,6 +236,7 @@ export default function CanaryApp() {
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [selectedOrganizationId, setSelectedOrganizationId] = useState("");
   const [demoPrivateKey, setDemoPrivateKey] = useState<JsonWebKey | null>(null);
+  const [useOnchainDemoCommitment, setUseOnchainDemoCommitment] = useState(false);
 
   const [reportBody, setReportBody] = useState("");
   const [evidence, setEvidence] = useState<EvidencePayload[]>([]);
@@ -286,7 +299,7 @@ export default function CanaryApp() {
         if (!active) return;
         setDemoPrivateKey(keys.privateKey);
         const demoOrganization: Organization = {
-          id: "demo-press-watch",
+          id: "canary-demo-org",
           slug: "press-watch",
           name: "Press Watch Desk",
           description: "Independent newsroom receiving evidence about suppressed public-interest disclosures.",
@@ -298,7 +311,12 @@ export default function CanaryApp() {
         try {
           const response = await canaryApi.organizations();
           if (!active) return;
-          if (response.organizations?.length) {
+          if (response.mode === "demo") {
+            setOrganizations([demoOrganization]);
+            setSelectedOrganizationId(demoOrganization.id);
+            setMode("demo");
+            setBootMessage("Local demo mode is active; no simulated chain action is presented as real.");
+          } else if (response.organizations?.length) {
             setOrganizations(response.organizations);
             setSelectedOrganizationId(response.organizations[0].id);
             setMode("service");
@@ -448,15 +466,16 @@ export default function CanaryApp() {
         authorPublicKey: authorship.authorPublicKey,
         signature: authorship.signature,
       };
+      const requiresOnchainCommitment = mode === "service" || useOnchainDemoCommitment;
       let confirmedCommitmentHash = "";
-      if (mode === "service") {
+      if (requiresOnchainCommitment) {
         if (!walletAccount || !walletAddress) {
-          throw new Error("Connect a Wallet API 0.10+ account before service-mode commitment.");
+          throw new Error("Connect a Wallet API 0.10+ account before an on-chain commitment.");
         }
         if (!canaryCommitmentHelperAddress) {
           throw new Error("Report commitment helper is not configured. Ciphertext was not posted.");
         }
-        setFlow((current) => transition(current, { type: "start", message: "Approve the report commitment in your wallet…" }));
+        setFlow((current) => transition(current, { type: "start", message: "Approve the private STRK20 report commitment in your wallet…" }));
         confirmedCommitmentHash = await submitReportCommitment({
           account: walletAccount,
           specs: walletSpecs,
@@ -476,7 +495,14 @@ export default function CanaryApp() {
         });
         setCommitmentHash(confirmedCommitmentHash);
       }
-      setFlow((current) => transition(current, { type: "start", message: mode === "demo" ? "Saving encrypted report to the labeled local demo desk…" : "Commitment confirmed. Submitting ciphertext and exact transaction hash…" }));
+      setFlow((current) => transition(current, {
+        type: "start",
+        message: mode === "demo"
+          ? requiresOnchainCommitment
+            ? "Sepolia commitment confirmed. Saving ciphertext only to the labeled local demo desk…"
+            : "Saving encrypted report to the labeled local demo desk…"
+          : "Commitment confirmed. Submitting ciphertext and exact transaction hash…",
+      }));
       const savedFromService =
         mode === "demo"
           ? draftReport
@@ -526,7 +552,9 @@ export default function CanaryApp() {
         type: "succeed",
         step: "receipt",
         message: mode === "demo"
-          ? "Local demo ciphertext saved; this is not an organization or chain confirmation. Save the protected receipt now."
+          ? requiresOnchainCommitment
+            ? "Sepolia commitment confirmed; ciphertext remains in the labeled local demo. Save the protected receipt now."
+            : "Local demo ciphertext saved; this is not an organization or chain confirmation. Save the protected receipt now."
           : "Commitment and confidential API submission confirmed. Save the protected receipt now.",
       }));
       setSubmitStage("receipt");
@@ -993,6 +1021,7 @@ export default function CanaryApp() {
         <SectionTitle focusTarget kicker="Secure intake / newsroom desk" title="Choose the inbox that can act." deck="Every desk publishes its encryption key, accepted shielded token, and reward policy before you disclose anything." />
         {booting ? <Notice tone="pending">Generating an ephemeral local demo key and discovering organization inboxes…</Notice> : null}
         {bootMessage ? <Notice tone={mode === "demo" ? "note" : "danger"}>{bootMessage}</Notice> : null}
+        {mode === "demo" ? <PublicDemoHelperNotice /> : null}
         <div className={styles.inboxGrid}>
           {organizations.map((organization) => (
             <button
@@ -1053,6 +1082,22 @@ export default function CanaryApp() {
             <input type="checkbox" checked={requestedPublicRelease} onChange={(event) => setRequestedPublicRelease(event.target.checked)} />
             <span><b>Prepare for public release after confidential confirmation</b><small>On by default. Nothing becomes public until the receipt is saved and you complete a second irreversible-release confirmation.</small></span>
           </label>
+          {mode === "demo" ? (
+            <label className={styles.checkRow}>
+              <input
+                type="checkbox"
+                checked={useOnchainDemoCommitment}
+                disabled={!walletReadiness.ready}
+                onChange={(event) => setUseOnchainDemoCommitment(event.target.checked)}
+              />
+              <span>
+                <b>Also request one private STRK20 commitment on Sepolia</b>
+                <small>{walletReadiness.ready
+                  ? "The wallet will withdraw 1 base unit to Canary’s pool-bound helper, return it to an open note, and wait for confirmation. Ciphertext still stays in this local demo."
+                  : `${walletReadiness.message} This option stays off until a compatible Sepolia privacy wallet is ready.`}</small>
+              </span>
+            </label>
+          ) : null}
           <div className={styles.processRail} aria-label="Encrypted submission stages">
             <span>Canonicalize</span><span>Create Stark authorship key</span><span>Encrypt to newsroom</span><span>Submit ciphertext</span>
           </div>
@@ -1072,6 +1117,7 @@ export default function CanaryApp() {
             <div><dt>Report</dt><dd>{reportBody.trim().length} characters · {evidence.length} evidence file{evidence.length === 1 ? "" : "s"}</dd></div>
             <div><dt>Public release</dt><dd>{requestedPublicRelease ? "Prepared, never automatic" : "Keep confidential after receipt"}</dd></div>
             <div><dt>Receipt</dt><dd>Password stays local and is never recoverable by Canary.</dd></div>
+            {mode === "demo" ? <div><dt>Sepolia commitment</dt><dd>{useOnchainDemoCommitment ? "Wallet approval required; ciphertext remains local" : "Not requested — local demo only"}</dd></div> : null}
           </dl>
           <p className={styles.confirmationExcerpt}>{reportBody.trim() || "No report narrative is ready."}</p>
           <div className={styles.splitActions}>
@@ -1116,7 +1162,7 @@ export default function CanaryApp() {
             <div><dt>Report ID</dt><dd><code>{storedReport.id}</code></dd></div>
             <div><dt>Coordinates</dt><dd><code>{storedReport.coordinates}</code></dd></div>
             <div><dt>Report hash</dt><dd><code>{short(storedReport.reportHash, 14, 10)}</code></dd></div>
-            <div><dt>Status</dt><dd>{mode === "demo" ? "Local demo only — no organization or chain confirmation" : "Commitment and encrypted submission confirmed"}</dd></div>
+            <div><dt>Status</dt><dd>{mode === "demo" ? commitmentHash ? "Sepolia commitment confirmed; ciphertext remains local demo only" : "Local demo only — no organization or chain confirmation" : "Commitment and encrypted submission confirmed"}</dd></div>
           </dl>
           <button className={styles.primaryButton} type="button" onClick={saveReceipt}>{receiptDownloaded ? "Download another protected copy" : "Download protected receipt"}</button>
         </article>
@@ -1183,7 +1229,7 @@ export default function CanaryApp() {
         ) : <Notice tone="note">Import the matching key, then choose a ciphertext. Decrypted text will appear only in this browser view.</Notice>}
         <div className={styles.commitmentBox}>
           <div><b>Submission commitment</b><span>Service mode binds organization, report ID, encrypted digest, canonical report hash, and author public key before ciphertext upload.</span></div>
-          {mode === "demo" ? <small>LOCAL DEMO: no commitment transaction was created.</small> : null}
+          {mode === "demo" ? <small>LOCAL DEMO: no commitment transaction was created. A pool-bound Sepolia helper is configured, but this local flow does not invoke it or claim a private transaction.</small> : null}
           {commitmentHash ? <code>{short(commitmentHash, 12, 8)} · confirmed before API submission</code> : <small>No confirmed service-mode commitment in this session.</small>}
         </div>
         <div className={styles.actionRow}><button className={styles.primaryButton} type="button" onClick={() => navigate(storedReport?.status === "published" ? "feed" : "receipt")}>{storedReport?.status === "published" ? "Open public feed" : "Return to release decision"} <span>→</span></button></div>

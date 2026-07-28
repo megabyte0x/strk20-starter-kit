@@ -14,9 +14,13 @@ import {
   HttpWalletVoteVerifier,
 } from "./adapters";
 import { GET as listReports, POST as submitReport } from "@/app/api/reports/route";
-import { resetCanaryServiceForTests } from "./container";
+import { canaryRuntimeMode, resetCanaryServiceForTests } from "./container";
 
 const commitmentInput = {
+  chainId: "SN_SEPOLIA" as const,
+  helperAddress: "0x444",
+  tokenAddress: "0x555",
+  amount: "0x1",
   organizationId: "org-1",
   reportId: "report-1",
   reportHash: "0x1",
@@ -25,6 +29,45 @@ const commitmentInput = {
   storageCid: "sha256-test",
   transactionHash: "0x3",
 };
+
+test("runtime mode keeps a configured local service in explicit demo mode", () => {
+  const previous = process.env.CANARY_DEMO_MODE;
+  try {
+    process.env.CANARY_DEMO_MODE = "true";
+    assert.equal(canaryRuntimeMode(), "demo");
+    process.env.CANARY_DEMO_MODE = "false";
+    assert.equal(canaryRuntimeMode(), "service");
+  } finally {
+    if (previous === undefined) delete process.env.CANARY_DEMO_MODE;
+    else process.env.CANARY_DEMO_MODE = previous;
+  }
+});
+
+test("real commitment verifier requires the exact verified Sepolia coordinates", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      confirmed: true,
+      ...commitmentInput,
+    }))) as typeof fetch;
+    assert.deepEqual(
+      await new HttpCommitmentVerifier("https://verifier.example/commitments").verify(commitmentInput),
+      { kind: "chain", status: "confirmed" },
+    );
+
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      confirmed: true,
+      ...commitmentInput,
+      amount: "0x2",
+    }))) as typeof fetch;
+    assert.deepEqual(
+      await new HttpCommitmentVerifier("https://verifier.example/commitments").verify(commitmentInput),
+      { kind: "chain", status: "failed", reason: "commitment_mismatch" },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test("real adapters fail closed when verifier configuration is absent", async () => {
   await assert.rejects(new HttpCommitmentVerifier().verify(commitmentInput), (error: unknown) => {

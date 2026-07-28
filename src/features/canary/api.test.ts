@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { confirmsIrreversibleRelease, publicReportPayload } from "./api";
+import { addrSTRK } from "@/utils/constants";
+import { confirmsIrreversibleRelease, publicReportPayload, resolveRewardTokenAddress } from "./api";
+
+test("zero or empty reward token sentinels fall back to STRK", () => {
+  assert.equal(resolveRewardTokenAddress(""), addrSTRK);
+  assert.equal(resolveRewardTokenAddress("0x0"), addrSTRK);
+  assert.equal(resolveRewardTokenAddress("0x000000000000"), addrSTRK);
+  assert.equal(resolveRewardTokenAddress("0x555"), "0x555");
+  assert.equal(resolveRewardTokenAddress(addrSTRK), addrSTRK);
+});
 
 test("public release confirmation is fail-closed", () => {
   assert.equal(confirmsIrreversibleRelease("PUBLISH", true), true);

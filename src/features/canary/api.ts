@@ -98,7 +98,16 @@ function parseEncryptionJwk(value: string): JsonWebKey {
   }
 }
 
+// The service seeds "0x0" when CANARY_REWARD_TOKEN_ADDRESS is unset. Any zero
+// value must fall back to STRK here, or wallet actions target token 0x0 and the
+// wallet reports an insufficient balance regardless of the user's real funds.
+export function resolveRewardTokenAddress(raw: string): string {
+  if (!raw || /^0x0*$/i.test(raw)) return addrSTRK;
+  return raw;
+}
+
 function organization(raw: RawOrganization): Organization {
+  const rewardTokenAddress = resolveRewardTokenAddress(raw.rewardTokenAddress);
   return {
     id: raw.id,
     name: raw.name,
@@ -106,8 +115,8 @@ function organization(raw: RawOrganization): Organization {
     description: "Public-interest reporting desk with locally decrypted confidential intake.",
     reportEncryptionPublicKey: parseEncryptionJwk(raw.encryptionPublicKey),
     supportedToken: {
-      address: raw.rewardTokenAddress || addrSTRK,
-      symbol: raw.rewardTokenSymbol || "STRK",
+      address: rewardTokenAddress,
+      symbol: rewardTokenAddress === addrSTRK ? "STRK" : raw.rewardTokenSymbol || "STRK",
       decimals: 18,
     },
     rewardPolicy: `Verified claims may receive confirmed reconciled tips. Minimum private tip: ${raw.minimumTip} base units.`,
@@ -169,8 +178,8 @@ function post(raw: RawPost): PublicPost {
 
 export const canaryApi = {
   organizations: async () => {
-    const response = await request<{ organizations: RawOrganization[] }>("/api/organizations");
-    return { organizations: response.organizations.map(organization) };
+    const response = await request<{ mode: "demo" | "service"; organizations: RawOrganization[] }>("/api/organizations");
+    return { mode: response.mode, organizations: response.organizations.map(organization) };
   },
   reports: async () => {
     const response = await request<{ reports: RawReport[] }>("/api/reports");

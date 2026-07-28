@@ -46,3 +46,6 @@ A1priv/A1priv.ts
 
 # cairo build artifacts
 /cairo/target/
+
+# canary runtime service data (report envelopes, local state)
+/.canary/

@@ -20,6 +20,24 @@ When a required URL/address is absent or returns anything other than the expecte
 
 ## Evidence still pending
 
+### Sepolia deployer and helper class — 25 July 2026
+
+- OpenZeppelin deployer account: `0x31d722e075a0e4304538bd9d86dbe86d9f8b0a4a891d6be9cd33d7b6285aa0f`
+- Account deployment transaction: [`0x59bb…87f2`](https://sepolia.voyager.online/tx/0x059bb37e7da1ab09153cfc31cfe7e1e376d74723cbe98e83c29bd0008ce887f2)
+- `CanaryCommitmentHelper` class hash: [`0x20d5…52e8`](https://sepolia.voyager.online/class/0x0020d527f54383bdff187f0b82216601f02c2b76c7eab065ec9992f6578952e8)
+- Class declaration transaction: [`0x1d3c…87d7`](https://sepolia.voyager.online/tx/0x01d3cc3795d1a80e0f63d4b2c195ec88ff9eec45f9dc13b353420d40685d87d7)
+- Public demo helper instance: [`0x02a5…b00c9`](https://sepolia.voyager.online/contract/0x02a52c72c8b5ef10b1b2e9011cc0d5136c10d378cda87ccb06b9c3d43a9b00c9)
+- Instance deployment transaction: [`0x3ff9…d0fc`](https://sepolia.voyager.online/tx/0x03ff9051781269baa45d53d0c4aa082e70bccbc033993c1a49cc8df9e024d0fc)
+- ABI-verified STRK20 Sepolia pool (`privacy::interface` class): [`0x254a…0d91`](https://sepolia.voyager.online/contract/0x254a6b2997ef52e9f830ce1f543f6b29768295e8d17e2267d672c552cfe0d91)
+- Active pool-bound Canary helper: [`0x00b7…b752`](https://sepolia.voyager.online/contract/0x00b7070314844e8d50bda4f196ad0e9330a989c741105adaa99846bc9812b752)
+- Active helper deployment transaction: [`0x0166…bb12`](https://sepolia.voyager.online/tx/0x0166d93cfe14e922606bb2e3b0caec2c4c93cd5a05b5d17ea58ed4ce2251bb12)
+- Superseded forwarder-bound helper (25 July 2026): [`0x01d5…2571`](https://sepolia.voyager.online/contract/0x01d5fc9d9f8fe71112f74d5472eb4d5e602d0ab82bdfb7901f4b60b925e72571) — its "pool" `0x075a…316c` is actually the AVNU gas forwarder (`avnu::forwarder::IForwarder`), so `privacy_invoke` reverted with `BAD_POOL` (surfaced as `Paymaster error 156: TRANSACTION_EXECUTION_ERROR`). Pool identity must be verified against the deployed class ABI, not against which contracts appear in wallet transaction traffic.
+- Superseded wrong-pool helper: [`0x06c2…a524`](https://sepolia.voyager.online/contract/0x06c299b67569b29f1278ed8a1eba96292feb8a0d09c43f654b4c93681baca524)
+
+The public demo helper instance is configured with the hackathon deployer account as its authorized caller, Sepolia STRK as its token, and the `CANARY_REPORT_COMMITMENT_V1` / `CANARY_HACKATHON_2026` hashes. It proves public hash-recording mechanics only: it is not a STRK20 privacy-pool integration, must remain in demo mode, and must not be represented as private transfers. A real STRK20 deployment remains pending the verified pool configuration. No private key is stored in this repository.
+
+The active pool-bound helper is configured for the ABI-verified pool, Sepolia STRK, `CANARY_REPORT_COMMITMENT_V1`, and the `canary-demo-org` organization hash. Local demo mode now offers an explicit wallet-gated option to submit one commitment through this lane while retaining ciphertext locally. Until a compatible wallet completes a shield/private-action/discovery run, that UI is configuration evidence rather than a claim that STRK20 privacy is working end to end.
+
 ### Observed wallet handshake — 25 July 2026
 
 - The installed Xverse browser extension connected through `WalletAccountV6` on Starknet Mainnet and returned Wallet API versions `0.7.2` and `0.10.3`; Canary displayed the masked account, network, and capability without reading a shielded balance.

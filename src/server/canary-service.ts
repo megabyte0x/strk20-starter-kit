@@ -30,6 +30,7 @@ import type {
   VoteDirection,
   WalletSignature,
 } from "@/domain/types";
+import type { CommitmentRuntimeConfig } from "@/contracts/canaryCommitment";
 import type { ContentStore, ChainCommitmentVerifier, Strk20Reconciler, WalletVoteVerifier } from "./ports";
 import { FileRepository } from "./file-repository";
 
@@ -47,6 +48,7 @@ interface ServiceOptions {
   walletVoteVerifier: WalletVoteVerifier;
   serverSecret: string;
   chainId: string;
+  commitmentConfig: CommitmentRuntimeConfig;
   now?: () => Date;
   signatureVerifier?: SignatureVerifier;
 }
@@ -158,6 +160,13 @@ export class CanaryService {
     );
     if (!organization) throw notFound("Organization");
 
+    const transactionAlreadyBound = state.reports.find(
+      (report) => report.commitmentTransactionHash.toLowerCase() === input.commitmentTransactionHash.toLowerCase(),
+    );
+    if (transactionAlreadyBound && transactionAlreadyBound.id !== input.reportId) {
+      throw conflict("commitment transaction hash is already bound to another report");
+    }
+
     const existing = state.reports.find((report) => report.id === input.reportId);
     if (existing) {
       if (
@@ -175,6 +184,7 @@ export class CanaryService {
 
     const { cid } = await this.options.contentStore.putEncryptedEnvelope(input.envelope);
     const verification = await this.options.commitmentVerifier.verify({
+      ...this.options.commitmentConfig,
       organizationId: input.organizationId,
       reportId: input.reportId,
       reportHash: input.reportHash,

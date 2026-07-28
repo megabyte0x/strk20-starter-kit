@@ -1,4 +1,5 @@
 import path from "node:path";
+import type { CommitmentRuntimeConfig } from "@/contracts/canaryCommitment";
 import type { Organization } from "@/domain/types";
 import {
   DemoCommitmentVerifier,
@@ -18,6 +19,7 @@ export interface CanaryServiceFactoryOptions {
   organization: Organization;
   serverSecret: string;
   chainId: string;
+  commitmentConfig: CommitmentRuntimeConfig;
   commitmentVerifier: ChainCommitmentVerifier;
   reconciler: Strk20Reconciler;
   walletVoteVerifier: WalletVoteVerifier;
@@ -39,6 +41,7 @@ export function createCanaryService(options: CanaryServiceFactoryOptions): Canar
     walletVoteVerifier: options.walletVoteVerifier,
     serverSecret: options.serverSecret,
     chainId: options.chainId,
+    commitmentConfig: options.commitmentConfig,
     now: options.now,
     signatureVerifier: options.signatureVerifier,
   });
@@ -46,9 +49,37 @@ export function createCanaryService(options: CanaryServiceFactoryOptions): Canar
 
 let service: CanaryService | undefined;
 
+export function canaryRuntimeMode(): "demo" | "service" {
+  return process.env.CANARY_DEMO_MODE === "true" ? "demo" : "service";
+}
+
+function configuredCommitmentConfig(organization: Organization, demoMode: boolean): CommitmentRuntimeConfig {
+  const chainId = process.env.CANARY_CHAIN_ID ?? "SN_SEPOLIA";
+  if (chainId !== "SN_SEPOLIA") throw new Error("Canary real commitments require CANARY_CHAIN_ID=SN_SEPOLIA");
+  const config: CommitmentRuntimeConfig = {
+    chainId,
+    helperAddress: process.env.CANARY_COMMITMENT_HELPER_ADDRESS
+      ?? process.env.NEXT_PUBLIC_CANARY_COMMITMENT_HELPER_ADDRESS
+      ?? "0x0",
+    tokenAddress: process.env.CANARY_COMMITMENT_TOKEN_ADDRESS ?? organization.rewardTokenAddress,
+    amount: process.env.CANARY_COMMITMENT_AMOUNT_BASE_UNITS ?? "0x1",
+  };
+  const nonzeroHex = (value: string) => /^0x[0-9a-f]+$/i.test(value) && BigInt(value) !== 0n;
+  if (!demoMode && !nonzeroHex(config.helperAddress)) {
+    throw new Error("CANARY_COMMITMENT_HELPER_ADDRESS is required for real commitments");
+  }
+  if (!demoMode && !nonzeroHex(config.tokenAddress)) {
+    throw new Error("CANARY_COMMITMENT_TOKEN_ADDRESS is required for real commitments");
+  }
+  if (!demoMode && (!/^0x[0-9a-f]+$/i.test(config.amount) || config.amount === "0x0")) {
+    throw new Error("CANARY_COMMITMENT_AMOUNT_BASE_UNITS must be a nonzero hexadecimal amount");
+  }
+  return config;
+}
+
 export function getCanaryService(): CanaryService {
   if (service) return service;
-  const demoMode = process.env.CANARY_DEMO_MODE === "true";
+  const demoMode = canaryRuntimeMode() === "demo";
   const serverSecret = process.env.CANARY_SERVER_SECRET;
   if (!serverSecret) {
     throw new Error("CANARY_SERVER_SECRET is required");
@@ -72,6 +103,7 @@ export function getCanaryService(): CanaryService {
     organization,
     serverSecret,
     chainId: process.env.CANARY_CHAIN_ID ?? "SN_SEPOLIA",
+    commitmentConfig: configuredCommitmentConfig(organization, demoMode),
     commitmentVerifier: demoMode
       ? new DemoCommitmentVerifier()
       : new HttpCommitmentVerifier(process.env.CANARY_CHAIN_VERIFIER_URL),

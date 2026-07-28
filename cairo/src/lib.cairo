@@ -1,3 +1,5 @@
+pub mod commitment;
+
 use starknet::ContractAddress;
 
 // Must match privacy::objects::OpenNoteDeposit (positional Serde).
@@ -15,85 +17,159 @@ pub trait IErc20<TState> {
 }
 
 #[starknet::interface]
-pub trait IStrkInvokeHelper<TState> {
-    // Called by the privacy pool via selector!("privacy_invoke").
+pub trait ICanaryCommitmentHelper<TState> {
+    // Called by the privacy pool via selector!("privacy_invoke"). The fields
+    // deliberately match the wallet action in src/features/wallet/strk20.ts.
     fn privacy_invoke(
         ref self: TState,
-        token: ContractAddress, // STRK (literal felt in calldata)
-        pool_address: ContractAddress, // wallet placeholder: poolAddress
-        note_id: felt252 // wallet placeholder: openNoteIds[0]
+        domain_hash: felt252,
+        organization_id_hash: felt252,
+        report_id_hash: felt252,
+        encrypted_digest_hash: felt252,
+        report_hash: felt252,
+        author_public_key_hash: felt252,
+        token: ContractAddress,
+        amount: u128,
+        pool_address: ContractAddress,
+        note_id: felt252,
     ) -> Span<OpenNoteDeposit>;
-    fn get_invoke_count(self: @TState) -> u64;
-    fn get_last_note_id(self: @TState) -> felt252;
+    fn get_commitment(self: @TState, report_id_hash: felt252) -> CommitmentRecord;
+}
+
+#[derive(Serde, Copy, Drop, PartialEq, Debug, starknet::Store)]
+pub struct CommitmentRecord {
+    pub encrypted_digest_hash: felt252,
+    pub report_hash: felt252,
+    pub author_public_key_hash: felt252,
+    pub token: ContractAddress,
+    pub amount: u128,
+    pub note_id: felt252,
 }
 
 #[starknet::contract]
-mod StrkInvokeHelper {
-    use starknet::storage::{StoragePointerReadAccess, StoragePointerWriteAccess};
-    use starknet::{ContractAddress, get_caller_address, get_contract_address};
-    use super::{IErc20Dispatcher, IErc20DispatcherTrait, OpenNoteDeposit};
+mod CanaryCommitmentHelper {
+    use starknet::storage::{
+        Map, StoragePathEntry, StoragePointerReadAccess, StoragePointerWriteAccess,
+    };
+    use starknet::{ContractAddress, get_caller_address};
+    use super::{CommitmentRecord, IErc20Dispatcher, IErc20DispatcherTrait, OpenNoteDeposit};
+    use super::commitment::{CommitmentRequest, is_valid_commitment};
 
     mod errors {
         pub const BAD_POOL: felt252 = 'BAD_POOL';
-        pub const NO_INPUT: felt252 = 'NO_INPUT';
-        pub const AMOUNT_OVERFLOW: felt252 = 'AMOUNT_OVERFLOW';
+        pub const BAD_TOKEN: felt252 = 'BAD_TOKEN';
+        pub const BAD_DOMAIN: felt252 = 'BAD_DOMAIN';
+        pub const BAD_ORG: felt252 = 'BAD_ORG';
+        pub const BAD_COMMITMENT: felt252 = 'BAD_COMMITMENT';
+        pub const REPORT_EXISTS: felt252 = 'REPORT_EXISTS';
     }
 
     #[storage]
     struct Storage {
-        invoke_count: u64,
-        last_note_id: felt252,
+        pool_address: ContractAddress,
+        token: ContractAddress,
+        domain_hash: felt252,
+        organization_id_hash: felt252,
+        used_report_ids: Map<felt252, bool>,
+        commitments: Map<felt252, CommitmentRecord>,
     }
 
     #[event]
     #[derive(Drop, starknet::Event)]
     enum Event {
-        Invoked: Invoked,
+        CommitmentRecorded: CommitmentRecorded,
     }
 
     #[derive(Drop, starknet::Event)]
-    struct Invoked {
+    struct CommitmentRecorded {
         #[key]
-        note_id: felt252,
+        report_id_hash: felt252,
+        encrypted_digest_hash: felt252,
+        report_hash: felt252,
+        author_public_key_hash: felt252,
         amount: u128,
-        caller: ContractAddress,
+    }
+
+    #[constructor]
+    fn constructor(
+        ref self: ContractState,
+        pool_address: ContractAddress,
+        token: ContractAddress,
+        domain_hash: felt252,
+        organization_id_hash: felt252,
+    ) {
+        assert(domain_hash != 0, errors::BAD_DOMAIN);
+        assert(organization_id_hash != 0, errors::BAD_ORG);
+        self.pool_address.write(pool_address);
+        self.token.write(token);
+        self.domain_hash.write(domain_hash);
+        self.organization_id_hash.write(organization_id_hash);
     }
 
     #[abi(embed_v0)]
-    impl HelperImpl of super::IStrkInvokeHelper<ContractState> {
+    impl HelperImpl of super::ICanaryCommitmentHelper<ContractState> {
         fn privacy_invoke(
             ref self: ContractState,
+            domain_hash: felt252,
+            organization_id_hash: felt252,
+            report_id_hash: felt252,
+            encrypted_digest_hash: felt252,
+            report_hash: felt252,
+            author_public_key_hash: felt252,
             token: ContractAddress,
+            amount: u128,
             pool_address: ContractAddress,
             note_id: felt252,
         ) -> Span<OpenNoteDeposit> {
-            // Demonstrates the poolAddress placeholder and validates it: it must be the caller.
             let caller = get_caller_address();
+            assert(caller == self.pool_address.read(), errors::BAD_POOL);
             assert(pool_address == caller, errors::BAD_POOL);
+            assert(token == self.token.read(), errors::BAD_TOKEN);
+            assert(domain_hash == self.domain_hash.read(), errors::BAD_DOMAIN);
+            assert(organization_id_hash == self.organization_id_hash.read(), errors::BAD_ORG);
+            assert(!self.used_report_ids.entry(report_id_hash).read(), errors::REPORT_EXISTS);
+
+            let request = CommitmentRequest {
+                domain_hash,
+                organization_id_hash,
+                report_id_hash,
+                encrypted_digest_hash,
+                report_hash,
+                author_public_key_hash,
+                token,
+                amount,
+                pool_address,
+                note_id,
+            };
+            assert(is_valid_commitment(@request), errors::BAD_COMMITMENT);
 
             let erc20 = IErc20Dispatcher { contract_address: token };
-            // The pool already sent the STRK here (phase order: withdraw < invoke).
-            let balance: u256 = erc20.balance_of(get_contract_address());
-            let amount: u128 = balance.try_into().expect(errors::AMOUNT_OVERFLOW);
-            assert(amount != 0, errors::NO_INPUT);
+            // The pool has already withdrawn the declared amount to this helper.
+            // Approve exactly that amount; never sweep unrelated helper balances.
+            erc20.approve(pool_address, u256 { low: amount.into(), high: 0 });
 
-            // Echo: allow the pool to pull everything back to fill the open note.
-            erc20.approve(pool_address, balance);
-
-            // Side effect — proves invoke runs arbitrary logic atomically.
-            self.invoke_count.write(self.invoke_count.read() + 1);
-            self.last_note_id.write(note_id);
-            self.emit(Invoked { note_id, amount, caller });
+            self.used_report_ids.entry(report_id_hash).write(true);
+            self.commitments.entry(report_id_hash).write(CommitmentRecord {
+                encrypted_digest_hash,
+                report_hash,
+                author_public_key_hash,
+                token,
+                amount,
+                note_id,
+            });
+            self.emit(CommitmentRecorded {
+                report_id_hash,
+                encrypted_digest_hash,
+                report_hash,
+                author_public_key_hash,
+                amount,
+            });
 
             array![OpenNoteDeposit { note_id, token, amount }].span()
         }
 
-        fn get_invoke_count(self: @ContractState) -> u64 {
-            self.invoke_count.read()
-        }
-
-        fn get_last_note_id(self: @ContractState) -> felt252 {
-            self.last_note_id.read()
+        fn get_commitment(self: @ContractState, report_id_hash: felt252) -> CommitmentRecord {
+            self.commitments.entry(report_id_hash).read()
         }
     }
 }

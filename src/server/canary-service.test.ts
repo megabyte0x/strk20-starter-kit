@@ -61,6 +61,12 @@ async function fixture(options: {
     },
     serverSecret: "test-secret-with-at-least-thirty-two-characters",
     chainId: "SN_SEPOLIA",
+    commitmentConfig: {
+      chainId: "SN_SEPOLIA",
+      helperAddress: "0x444",
+      tokenAddress: organization.rewardTokenAddress,
+      amount: "0x1",
+    },
     now: options.now,
     signatureVerifier: (_publicKey, _messageHash, signature) => signature.s === "0x1",
   });
@@ -220,6 +226,31 @@ test("submission keeps encrypted digest separate from the signed canonical repor
   assert.equal(report.encryptedDigest, sha256Hex(envelope));
   assert.equal(report.reportHash, "0x987");
   assert.notEqual(report.encryptedDigest, report.reportHash);
+});
+
+test("a confirmed commitment transaction cannot be rebound to another report", async () => {
+  const { organization, service } = await fixture();
+  const envelope: CiphertextEnvelope = {
+    version: "canary-envelope-v1",
+    algorithm: "test",
+    ephemeralPublicKey: "public",
+    nonce: "nonce",
+    ciphertext: "ciphertext",
+  };
+  const input = {
+    organizationId: organization.id,
+    encryptedDigest: sha256Hex(envelope),
+    reportHash: "0x987",
+    authorPublicKey: "0xabc",
+    authorSignature: validSignature,
+    commitmentTransactionHash: "0x111",
+    envelope,
+  };
+  await service.submitReport({ ...input, reportId: "report-1" });
+  await assert.rejects(
+    service.submitReport({ ...input, reportId: "report-2" }),
+    expectDomainCode("CONFLICT"),
+  );
 });
 
 test("submission rejects an invalid authorship signature before persistence", async () => {

@@ -1,6 +1,10 @@
 import type { TypedData, WALLET_API } from "@starknet-io/types-js";
-import { constants as snConstants, hash, num } from "starknet";
+import { hash, num } from "starknet";
 import type { WalletAccountV6 } from "starknet";
+import {
+  CANARY_COMMITMENT_AMOUNT_BASE_UNITS,
+  CANARY_COMMITMENT_DOMAIN,
+} from "@/contracts/canaryCommitment";
 import {
   addrSTRK,
   canaryCommitmentHelperAddress,
@@ -35,6 +39,76 @@ export class Strk20ActionError extends Error {
   ) {
     super(message);
   }
+}
+
+// Wallet-API FELT values must be minimal hex with no zero padding
+// (^0x(0|[a-fA-F1-9][a-fA-F0-9]{0,62})$). Zero-padded addresses like the
+// 0x04718f… STRK token fail the wallet's payload schema validation with
+// INVALID_REQUEST_PAYLOAD, so every felt/address is normalized before it
+// enters a wallet request.
+function toWalletFelt(value: string): string {
+  return num.toHex(num.toBigInt(value));
+}
+
+const feltForText = (value: string) => num.toHex(hash.starknetKeccak(value));
+
+type CommitmentEventSource = {
+  getBlockNumber(): Promise<number>;
+  getEvents(filter: {
+    address: string;
+    keys: string[][];
+    from_block: { block_number: number };
+    to_block: "latest";
+    chunk_size: number;
+  }): Promise<{ events: { transaction_hash: string }[] }>;
+};
+
+/**
+ * Recover a commitment transaction hash by watching the helper's
+ * CommitmentRecorded event for `reportIdHash`. STRK20 proving can outlive the
+ * wallet extension's response channel, so the submitted transaction may land
+ * on-chain while the dapp's wallet promise never settles. Resolves null when
+ * polling ends (timeout or `isSettled`) without a match.
+ */
+export async function waitForCommitmentRecorded(
+  provider: CommitmentEventSource,
+  input: {
+    helper: string;
+    reportIdHash: string;
+    intervalMs?: number;
+    timeoutMs?: number;
+    isSettled?: () => boolean;
+  },
+): Promise<string | null> {
+  const intervalMs = input.intervalMs ?? 10_000;
+  const timeoutMs = input.timeoutMs ?? 600_000;
+  const selector = feltForText("CommitmentRecorded");
+  const startedAt = Date.now();
+  let fromBlock = 0;
+  try {
+    // Small look-back so a commitment mined moments before polling starts is
+    // still observed.
+    fromBlock = Math.max(0, (await provider.getBlockNumber()) - 60);
+  } catch {
+    // keep scanning from genesis if the block number is unavailable
+  }
+  while (Date.now() - startedAt < timeoutMs) {
+    if (input.isSettled?.()) return null;
+    try {
+      const { events } = await provider.getEvents({
+        address: toWalletFelt(input.helper),
+        keys: [[selector], [input.reportIdHash]],
+        from_block: { block_number: fromBlock },
+        to_block: "latest",
+        chunk_size: 5,
+      });
+      if (events.length > 0) return events[0].transaction_hash;
+    } catch {
+      // transient RPC failures must not abort recovery
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  return null;
 }
 
 export function supportsWalletApi(specs: string[]): boolean {
@@ -131,9 +205,9 @@ export async function submitStrk20Transfer(input: {
   if (!gate.ready) throw new Strk20ActionError("submission_failed", gate.message);
   let transactionHash: string;
   try {
-    const result = await input.account.strk20InvokeTransaction([
-      { type: "transfer", token, amount: input.amount, recipient: input.recipient },
-    ]);
+    const result = await input.account.strk20InvokeTransaction(
+      buildTransferActions({ token, amount: input.amount, recipient: input.recipient }),
+    );
     transactionHash = result.transaction_hash;
     input.onSubmitted?.(transactionHash);
   } catch (error) {
@@ -175,6 +249,22 @@ export async function readShieldedBalances(input: {
   return input.account.strk20Balances([]);
 }
 
+export function buildTransferActions(input: {
+  token?: string;
+  amount: string;
+  recipient: string;
+}): WALLET_API.STRK20_ACTION[] {
+  const token = input.token ?? addrSTRK;
+  return [
+    {
+      type: "transfer",
+      token: toWalletFelt(token),
+      amount: toWalletFelt(input.amount),
+      recipient: toWalletFelt(input.recipient),
+    },
+  ];
+}
+
 export function buildCommitmentActions(input: {
   token?: string;
   amount: string;
@@ -187,22 +277,30 @@ export function buildCommitmentActions(input: {
   authorPublicKey: string;
 }): WALLET_API.STRK20_ACTION[] {
   const helper = input.helper ?? canaryCommitmentHelperAddress;
+  const token = input.token ?? addrSTRK;
   if (!/^0x[0-9a-f]+$/i.test(helper)) throw new Error("Report commitment helper is not configured.");
   if (!/^0x[0-9a-f]+$/i.test(input.recipient)) throw new Error("Commitment recipient is invalid.");
-  const feltForText = (value: string) => num.toHex(hash.starknetKeccak(value));
+  if (!/^0x[0-9a-f]+$/i.test(token) || /^0x0+$/i.test(token)) {
+    throw new Error("Reward token address is not configured. Set CANARY_REWARD_TOKEN_ADDRESS to a nonzero token.");
+  }
+  const feltToken = toWalletFelt(token);
+  const feltHelper = toWalletFelt(helper);
+  const feltAmount = toWalletFelt(input.amount);
   return [
-    { type: "withdraw", token: input.token ?? addrSTRK, amount: input.amount, recipient: helper },
-    { type: "transfer", token: input.token ?? addrSTRK, amount: "OPEN", recipient: input.recipient },
+    { type: "withdraw", token: feltToken, amount: feltAmount, recipient: feltHelper },
+    { type: "transfer", token: feltToken, amount: "OPEN", recipient: toWalletFelt(input.recipient) },
     {
       type: "invoke",
-      contract: helper,
+      contract: feltHelper,
       calldata: [
-        feltForText("CANARY_REPORT_COMMITMENT_V1"),
+        feltForText(CANARY_COMMITMENT_DOMAIN),
         feltForText(input.organizationId),
         feltForText(input.reportId),
         feltForText(input.encryptedDigest),
-        input.reportHash,
+        toWalletFelt(input.reportHash),
         feltForText(input.authorPublicKey),
+        feltToken,
+        feltAmount,
         "${poolAddress}",
         "${openNoteIds[0]}",
       ],
@@ -235,7 +333,7 @@ export async function submitReportCommitment(input: {
   try {
     const actions = buildCommitmentActions({
       token: input.token,
-      amount: "0x1",
+      amount: CANARY_COMMITMENT_AMOUNT_BASE_UNITS,
       recipient: input.recipient,
       helper: input.helper,
       organizationId: input.organizationId,
@@ -244,8 +342,26 @@ export async function submitReportCommitment(input: {
       reportHash: input.reportHash,
       authorPublicKey: input.authorPublicKey,
     });
-    const result = await input.account.strk20InvokeTransaction(actions);
-    transactionHash = result.transaction_hash;
+    // The wallet promise can be lost while the STRK20 prover finishes and the
+    // transaction still lands, so also watch the helper's CommitmentRecorded
+    // event for this report id and accept whichever signal arrives first.
+    let settled = false;
+    const walletSubmission = input.account
+      .strk20InvokeTransaction(actions)
+      .then((result) => result.transaction_hash);
+    const eventRecovery = waitForCommitmentRecorded(
+      myFrontendProviders[gate.providerIndex] as unknown as CommitmentEventSource,
+      {
+        helper: input.helper,
+        reportIdHash: feltForText(input.reportId),
+        isSettled: () => settled,
+      },
+    ).then((recovered) => recovered ?? walletSubmission);
+    try {
+      transactionHash = await Promise.race([walletSubmission, eventRecovery]);
+    } finally {
+      settled = true;
+    }
     input.onSubmitted?.(transactionHash);
   } catch (error) {
     throw classifyWalletError(error);

@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { constants as snConstants, ec, num } from "starknet";
-import { buildCommitmentActions, signVote, supportsWalletApi, walletGate } from "./strk20";
+import { constants as snConstants, ec, hash, num } from "starknet";
+import { CANARY_COMMITMENT_DOMAIN } from "@/contracts/canaryCommitment";
+import {
+  buildCommitmentActions,
+  buildTransferActions,
+  signVote,
+  supportsWalletApi,
+  waitForCommitmentRecorded,
+  walletGate,
+} from "./strk20";
+
+// SNIP wallet-API FELT: minimal hex, no zero-padding. Wallets validate every
+// payload field against this and reject violations with INVALID_REQUEST_PAYLOAD.
+const WALLET_FELT_PATTERN = /^0x(0|[a-fA-F1-9][a-fA-F0-9]{0,62})$/;
+const PLACEHOLDER_PATTERN = /^\$\{(?:openNoteIds\[[0-9]+\]|poolAddress)\}$/;
 
 test("Wallet API capability detection requires 0.10+ without reading balances", () => {
   assert.equal(supportsWalletApi([]), false);
@@ -43,13 +56,120 @@ test("report commitment actions preserve wallet-substituted literal placeholders
   assert.equal(actions[2].type, "invoke");
   if (actions[2].type === "invoke") {
     assert.deepEqual(actions[2].calldata.slice(-2), ["${poolAddress}", "${openNoteIds[0]}"]);
-    assert.equal(actions[2].calldata.length, 8);
+    assert.equal(actions[2].calldata.length, 10);
     assert.equal(actions[2].calldata[4], "0x6", "canonical Stark hash remains raw");
     assert.notEqual(actions[2].calldata[3], "0x5", "SHA-256 encrypted digest is deterministically felt-encoded");
+    assert.equal(actions[2].calldata[6], "0x1", "the helper receives the exact withdrawn token");
+    assert.equal(actions[2].calldata[7], "0x2", "the helper receives the exact withdrawn amount");
+    assert.equal(actions[2].calldata[0], num.toHex(hash.starknetKeccak(CANARY_COMMITMENT_DOMAIN)));
     for (const felt of actions[2].calldata.slice(0, -2)) {
       assert.ok(num.toBigInt(felt) < ec.starkCurve.CURVE.n, `${felt} must fit the Stark curve field`);
     }
   }
+});
+
+test("report commitment actions reject a zero or malformed token address", () => {
+  const base = {
+    amount: "0x2",
+    recipient: "0x3",
+    helper: "0x4",
+    organizationId: "org-1",
+    reportId: "report-1",
+    encryptedDigest: "0x5",
+    reportHash: "0x6",
+    authorPublicKey: "0x7",
+  };
+  assert.throws(() => buildCommitmentActions({ ...base, token: "0x0" }), /token/i);
+  assert.throws(() => buildCommitmentActions({ ...base, token: "0x000000" }), /token/i);
+  assert.throws(() => buildCommitmentActions({ ...base, token: "not-hex" }), /token/i);
+  assert.doesNotThrow(() => buildCommitmentActions({ ...base }));
+});
+
+test("commitment actions emit wallet-API felts even from zero-padded config values", () => {
+  const actions = buildCommitmentActions({
+    token: "0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d",
+    amount: "0x1",
+    recipient: "0x05d20a54dd2A70B9cCBB3aD88535737FeEE39Cc5B9f2009072617EC37bC4dc83",
+    helper: "0x01d5fc9d9f8fe71112f74d5472eb4d5e602d0ab82bdfb7901f4b60b925e72571",
+    organizationId: "org-1",
+    reportId: "report-1",
+    encryptedDigest: "0x5",
+    reportHash: "0x06ab",
+    authorPublicKey: "0x7",
+  });
+  for (const action of actions) {
+    for (const [field, value] of Object.entries(action)) {
+      if (field === "type" || value === "OPEN") continue;
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          assert.ok(
+            WALLET_FELT_PATTERN.test(item) || PLACEHOLDER_PATTERN.test(item),
+            `calldata item ${item} must be a wallet-API felt or placeholder`,
+          );
+        }
+        continue;
+      }
+      assert.ok(WALLET_FELT_PATTERN.test(value as string), `${field} ${value} must be a wallet-API felt`);
+    }
+  }
+});
+
+test("transfer actions emit wallet-API felts even from zero-padded config values", () => {
+  const actions = buildTransferActions({
+    token: "0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d",
+    amount: "0x0de0b6b3a7640000",
+    recipient: "0x075a180e18e56da1b1cae181c92a288f586f5fe22c18df21cf97886f1e4b316c",
+  });
+  assert.equal(actions.length, 1);
+  const [transfer] = actions;
+  assert.equal(transfer.type, "transfer");
+  if (transfer.type === "transfer") {
+    assert.ok(WALLET_FELT_PATTERN.test(transfer.token), `token ${transfer.token}`);
+    assert.ok(WALLET_FELT_PATTERN.test(transfer.recipient), `recipient ${transfer.recipient}`);
+    assert.ok(WALLET_FELT_PATTERN.test(transfer.amount), `amount ${transfer.amount}`);
+  }
+});
+
+test("commitment event watcher recovers the transaction hash without a wallet callback", async () => {
+  const seenFilters: any[] = [];
+  let calls = 0;
+  const provider = {
+    getBlockNumber: async () => 12430000,
+    getEvents: async (filter: any) => {
+      seenFilters.push(filter);
+      calls += 1;
+      return calls < 2 ? { events: [] } : { events: [{ transaction_hash: "0xabc" }] };
+    },
+  };
+  const found = await waitForCommitmentRecorded(provider, {
+    helper: "0x00b7070314844e8d50bda4f196ad0e9330a989c741105adaa99846bc9812b752",
+    reportIdHash: num.toHex(hash.starknetKeccak("report-1")),
+    intervalMs: 1,
+    timeoutMs: 5_000,
+  });
+  assert.equal(found, "0xabc");
+  assert.equal(seenFilters[0].keys.length, 2, "filters by event selector and report id hash");
+  assert.equal(seenFilters[0].keys[0][0], num.toHex(hash.starknetKeccak("CommitmentRecorded")));
+  assert.match(seenFilters[0].address, /^0x[a-f1-9]/, "helper address is sent in wallet-felt form");
+});
+
+test("commitment event watcher stops when the wallet already settled", async () => {
+  const found = await waitForCommitmentRecorded(
+    {
+      getBlockNumber: async () => 1,
+      getEvents: async () => {
+        throw new Error("must not poll after settlement");
+      },
+    },
+    {
+      helper: "0x4",
+      reportIdHash: "0x5",
+      intervalMs: 1,
+      timeoutMs: 50,
+      isSettled: () => true,
+    },
+  );
+  assert.equal(found, null);
 });
 
 test("wallet vote typed data binds post, intent, direction, and Sepolia", async () => {

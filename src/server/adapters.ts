@@ -44,7 +44,24 @@ export class HttpCommitmentVerifier implements ChainCommitmentVerifier {
       code: "UNCONFIRMED_TRANSACTION",
       message: "Trusted commitment verifier rejected or could not verify the transaction",
     });
-    if (result.confirmed !== true) {
+    const expected = [
+      "transactionHash",
+      "chainId",
+      "helperAddress",
+      "tokenAddress",
+      "amount",
+      "organizationId",
+      "reportId",
+      "reportHash",
+      "encryptedDigest",
+      "authorPublicKey",
+    ] as const;
+    const matches = expected.every((field) => {
+      const received = result[field];
+      const supplied = input[field];
+      return typeof received === "string" && received.toLowerCase() === supplied.toLowerCase();
+    });
+    if (result.confirmed !== true || !matches) {
       return { kind: "chain", status: "failed", reason: "commitment_mismatch" } as const;
     }
     return { kind: "chain", status: "confirmed" } as const;
