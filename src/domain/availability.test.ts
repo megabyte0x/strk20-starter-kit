@@ -1,0 +1,318 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ec, num } from "starknet";
+import {
+  buildReleasedReportArtifact,
+  buildSignalBatch,
+  CANARY_SIGNAL_BATCH_ATTESTATION_V1,
+  signalBatchAttestationMessage,
+  validateReleasedReportArtifact,
+  verifySignedBatchChain,
+} from "./availability";
+import { sha256Hex, starkMessageHash } from "./canonical";
+import { verifyStarkSignature } from "./signatures";
+import type {
+  PublicReportPackage,
+  PublicVoteRecord,
+  ReleasedReportArtifact,
+  SignalBatch,
+  SignedSignalBatchArtifact,
+  StarkSignature,
+} from "./types";
+
+const AUTHOR_SECRET = "0x123456789";
+const OPERATOR_SECRET = "0x987654321";
+const AUTHOR_PUBLIC_KEY = ec.starkCurve.getStarkKey(AUTHOR_SECRET);
+const OPERATOR_PUBLIC_KEY = ec.starkCurve.getStarkKey(OPERATOR_SECRET);
+
+const publicPackage: PublicReportPackage = {
+  title: "Released finding",
+  summary: "A concise public summary",
+  body: "The complete public report body.",
+  evidence: [{ label: "Public record", url: "https://example.com/evidence" }],
+};
+
+function starkSignature(messageHash: string, secret: string): StarkSignature {
+  const signature = ec.starkCurve.sign(messageHash, secret);
+  return { r: num.toHex(signature.r), s: num.toHex(signature.s) };
+}
+
+function makeReleasedArtifact(
+  overrides: Partial<Omit<ReleasedReportArtifact, "version" | "releaseSignature">> = {},
+): ReleasedReportArtifact {
+  const values = {
+    postId: "post-1",
+    reportId: "report-1",
+    organizationId: "org-1",
+    reportHash: "0xabc123",
+    authorPublicKey: AUTHOR_PUBLIC_KEY,
+    publishedAt: "2026-07-28T13:00:00.000Z",
+    confirmationKind: "chain" as const,
+    publicPackage,
+    ...overrides,
+  };
+  const releaseMessage = starkMessageHash({
+    action: "canary-public-release",
+    version: 1,
+    reportId: values.reportId,
+    reportHash: values.reportHash,
+    publicPackageHash: sha256Hex(values.publicPackage),
+  });
+
+  return buildReleasedReportArtifact({
+    ...values,
+    releaseSignature: starkSignature(releaseMessage, AUTHOR_SECRET),
+  });
+}
+
+function vote(overrides: Partial<PublicVoteRecord> = {}): PublicVoteRecord {
+  return {
+    postId: "post-1",
+    direction: "up",
+    intentId: "intent-1",
+    walletAddress: "0x1",
+    signature: ["0x11", "0x12"],
+    chainId: "SN_SEPOLIA",
+    updatedAt: "2026-07-28T13:01:00.000Z",
+    ...overrides,
+  };
+}
+
+function signedBatch(batch: SignalBatch): SignedSignalBatchArtifact {
+  const messageHash = starkMessageHash({
+    action: "canary-signal-batch-attestation",
+    version: 1,
+    batchSha256: sha256Hex(batch),
+  });
+  return {
+    version: "canary-signed-signal-batch-v1",
+    batch,
+    attestation: starkSignature(messageHash, OPERATOR_SECRET),
+  };
+}
+
+function batch(
+  sequence: number,
+  previousSignedArtifact: SignedSignalBatchArtifact | null,
+  overrides: Partial<Pick<SignalBatch, "votes" | "tipAggregates" | "generatedAt">> = {},
+): SignalBatch {
+  return buildSignalBatch({
+    sequence,
+    previousSignedArtifact,
+    generatedAt: `2026-07-28T13:0${sequence}:00.000Z`,
+    votes: [vote()],
+    tipAggregates: [
+      { postId: "post-1", tipBoost: 1.5, walletTipPoints: [1, 2], tipsOpen: true },
+    ],
+    ...overrides,
+  });
+}
+
+test("builds the exact released-report artifact from explicit values", () => {
+  const artifact = makeReleasedArtifact();
+
+  assert.deepEqual(Object.keys(artifact).sort(), [
+    "authorPublicKey",
+    "confirmationKind",
+    "organizationId",
+    "postId",
+    "publicPackage",
+    "publishedAt",
+    "releaseSignature",
+    "reportHash",
+    "reportId",
+    "version",
+  ]);
+  assert.equal(artifact.version, "canary-released-report-v1");
+  assert.equal(artifact.postId, "post-1");
+  assert.equal(artifact.publishedAt, "2026-07-28T13:00:00.000Z");
+  assert.equal("transactionHash" in artifact, false);
+});
+
+test("accepts a released artifact with valid IDs, timestamp, package, and author signature", () => {
+  assert.equal(
+    validateReleasedReportArtifact(makeReleasedArtifact(), verifyStarkSignature),
+    true,
+  );
+});
+
+test("rejects malformed released-artifact IDs", () => {
+  assert.equal(
+    validateReleasedReportArtifact(makeReleasedArtifact({ postId: "" }), verifyStarkSignature),
+    false,
+  );
+  assert.equal(
+    validateReleasedReportArtifact(makeReleasedArtifact({ reportId: "" }), verifyStarkSignature),
+    false,
+  );
+  assert.equal(
+    validateReleasedReportArtifact(
+      makeReleasedArtifact({ organizationId: "bad organization" }),
+      verifyStarkSignature,
+    ),
+    false,
+  );
+});
+
+test("rejects a noncanonical release timestamp", () => {
+  assert.equal(
+    validateReleasedReportArtifact(
+      makeReleasedArtifact({ publishedAt: "2026-07-28" }),
+      verifyStarkSignature,
+    ),
+    false,
+  );
+});
+
+test("rejects a public package that does not match the release authorization", () => {
+  const changedPackage = makeReleasedArtifact();
+  changedPackage.publicPackage = { ...changedPackage.publicPackage, body: "Substituted body" };
+  assert.equal(validateReleasedReportArtifact(changedPackage, verifyStarkSignature), false);
+});
+
+test("rejects an invalid author release signature", () => {
+  const changedSignature = makeReleasedArtifact();
+  changedSignature.releaseSignature = { r: "0x1", s: "0x1" };
+  assert.equal(validateReleasedReportArtifact(changedSignature, verifyStarkSignature), false);
+});
+
+test("post ID and publication time change the artifact digest but remain outside release authorization", () => {
+  const original = makeReleasedArtifact();
+  const changedPostId = { ...original, postId: "post-2" };
+  const changedPublishedAt = { ...original, publishedAt: "2026-07-28T14:00:00.000Z" };
+
+  assert.notEqual(sha256Hex(changedPostId), sha256Hex(original));
+  assert.notEqual(sha256Hex(changedPublishedAt), sha256Hex(original));
+  assert.equal(validateReleasedReportArtifact(changedPostId, verifyStarkSignature), true);
+  assert.equal(validateReleasedReportArtifact(changedPublishedAt, verifyStarkSignature), true);
+});
+
+test("uses the exact signal-batch attestation domain and unsigned batch digest", () => {
+  const unsignedBatch = batch(0, null);
+
+  assert.deepEqual(CANARY_SIGNAL_BATCH_ATTESTATION_V1, {
+    action: "canary-signal-batch-attestation",
+    version: 1,
+  });
+  assert.equal(
+    signalBatchAttestationMessage(unsignedBatch),
+    starkMessageHash({
+      action: "canary-signal-batch-attestation",
+      version: 1,
+      batchSha256: sha256Hex(unsignedBatch),
+    }),
+  );
+});
+
+test("builds a full signal snapshot", () => {
+  const first = signedBatch(batch(0, null));
+  const second = batch(1, first, {
+    votes: [vote(), vote({ postId: "post-2", walletAddress: "0x2", intentId: "intent-2" })],
+    tipAggregates: [
+      { postId: "post-1", tipBoost: 1.5, walletTipPoints: [1, 2], tipsOpen: true },
+      { postId: "post-2", tipBoost: 0, walletTipPoints: [], tipsOpen: false },
+    ],
+  });
+
+  assert.equal(second.votes.length, 2);
+  assert.equal(second.tipAggregates.length, 2);
+});
+
+test("links a batch to the previous signed artifact digest", () => {
+  const first = signedBatch(batch(0, null));
+  const second = batch(1, first);
+
+  assert.equal(second.previousBatchSha256, sha256Hex(first));
+  assert.notEqual(second.previousBatchSha256, sha256Hex(first.batch));
+});
+
+test("accepts an empty signed-batch chain", () => {
+  assert.equal(verifySignedBatchChain([], OPERATOR_PUBLIC_KEY, verifyStarkSignature), true);
+});
+
+test("accepts a valid signed full-snapshot chain", () => {
+  const first = signedBatch(batch(0, null));
+  const second = signedBatch(batch(1, first));
+
+  assert.equal(
+    verifySignedBatchChain([first, second], OPERATOR_PUBLIC_KEY, verifyStarkSignature),
+    true,
+  );
+});
+
+test("rejects a nonzero signed-batch chain head", () => {
+  const nonzeroHead = signedBatch(batch(1, null));
+  assert.equal(
+    verifySignedBatchChain([nonzeroHead], OPERATOR_PUBLIC_KEY, verifyStarkSignature),
+    false,
+  );
+});
+
+test("rejects a signed-batch sequence gap", () => {
+  const first = signedBatch(batch(0, null));
+  const gap = signedBatch({ ...batch(1, first), sequence: 2 });
+  assert.equal(verifySignedBatchChain([first, gap], OPERATOR_PUBLIC_KEY, verifyStarkSignature), false);
+});
+
+test("rejects a rewrite of a signed artifact already linked by its successor", () => {
+  const first = signedBatch(batch(0, null));
+  const second = signedBatch(batch(1, first));
+  const rewrittenFirst = signedBatch({ ...first.batch, generatedAt: "2026-07-28T12:59:00.000Z" });
+  assert.equal(
+    verifySignedBatchChain([rewrittenFirst, second], OPERATOR_PUBLIC_KEY, verifyStarkSignature),
+    false,
+  );
+});
+
+test("rejects a pointer to the previous unsigned batch", () => {
+  const first = signedBatch(batch(0, null));
+  const unsignedPointerBatch: SignalBatch = {
+    ...batch(1, first),
+    previousBatchSha256: sha256Hex(first.batch),
+  };
+  const unsignedPointer = signedBatch(unsignedPointerBatch);
+  assert.equal(
+    verifySignedBatchChain([first, unsignedPointer], OPERATOR_PUBLIC_KEY, verifyStarkSignature),
+    false,
+  );
+});
+
+test("rejects a bad operator attestation", () => {
+  const first = signedBatch(batch(0, null));
+  const badAttestation: SignedSignalBatchArtifact = {
+    ...first,
+    attestation: { r: "0x1", s: "0x1" },
+  };
+  assert.equal(
+    verifySignedBatchChain([badAttestation], OPERATOR_PUBLIC_KEY, verifyStarkSignature),
+    false,
+  );
+});
+
+test("rejects duplicate voter/post states using normalized wallet identity", () => {
+  const duplicateVotes = signedBatch(batch(0, null, {
+    votes: [
+      vote({ walletAddress: "0x01", direction: "up" }),
+      vote({ walletAddress: "0x1", direction: "down", intentId: "intent-2" }),
+    ],
+  }));
+
+  assert.equal(
+    verifySignedBatchChain([duplicateVotes], OPERATOR_PUBLIC_KEY, verifyStarkSignature),
+    false,
+  );
+});
+
+test("rejects duplicate per-post tip aggregates", () => {
+  const duplicateTips = signedBatch(batch(0, null, {
+    tipAggregates: [
+      { postId: "post-1", tipBoost: 1, walletTipPoints: [1], tipsOpen: true },
+      { postId: "post-1", tipBoost: 2, walletTipPoints: [2], tipsOpen: false },
+    ],
+  }));
+
+  assert.equal(
+    verifySignedBatchChain([duplicateTips], OPERATOR_PUBLIC_KEY, verifyStarkSignature),
+    false,
+  );
+});

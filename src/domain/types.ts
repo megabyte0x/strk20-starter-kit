@@ -32,6 +32,48 @@ export interface PublicReportPackage {
   evidence: PublicEvidence[];
 }
 
+export interface ReleasedReportArtifact {
+  version: "canary-released-report-v1";
+  postId: string;
+  reportId: string;
+  organizationId: string;
+  reportHash: string;
+  authorPublicKey: string;
+  releaseSignature: StarkSignature;
+  publishedAt: string;
+  confirmationKind: ConfirmationKind;
+  publicPackage: PublicReportPackage;
+}
+
+export interface PublicVoteRecord {
+  postId: string;
+  direction: "up" | "down";
+  intentId: string;
+  walletAddress: string;
+  signature: string[];
+  chainId: string;
+  updatedAt: string;
+}
+
+export interface SignalBatch {
+  sequence: number;
+  previousBatchSha256: string | null;
+  generatedAt: string;
+  votes: PublicVoteRecord[];
+  tipAggregates: Array<{
+    postId: string;
+    tipBoost: number;
+    walletTipPoints: number[];
+    tipsOpen: boolean;
+  }>;
+}
+
+export interface SignedSignalBatchArtifact {
+  version: "canary-signed-signal-batch-v1";
+  batch: SignalBatch;
+  attestation: StarkSignature;
+}
+
 export interface Organization {
   id: string;
   name: string;
@@ -71,6 +113,11 @@ export interface PostRecord {
   confirmationKind: ConfirmationKind;
   payoutState: "open" | "pending" | "closed";
   payoutId?: string;
+  releaseArtifact?: ReleasedReportArtifact;
+  releaseArtifactCid?: string;
+  releaseArtifactSha256?: string;
+  anchorTransactionHash?: string;
+  publicationStatus?: "pending" | "anchored" | "failed" | "demo";
 }
 
 export interface VoteRecord {
