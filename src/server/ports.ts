@@ -21,6 +21,11 @@ export interface ReplicationTarget {
   putBytes(bytes: Uint8Array): Promise<{ cid: string }>;
 }
 
+/** Read-only public seam; staged or unaccepted batches are never visible here. */
+export interface FinalizedSignalReader {
+  latest(): Promise<SignedSignalBatchArtifact | null>;
+}
+
 export interface CommitmentVerification {
   kind: ConfirmationKind;
   status: "confirmed" | "demo_confirmed" | "failed";
