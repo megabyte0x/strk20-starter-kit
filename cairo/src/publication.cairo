@@ -48,6 +48,7 @@ pub mod CanaryPublicationHelper {
         pub const BAD_DOMAIN: felt252 = 'BAD_DOMAIN';
         pub const BAD_PUBLICATION: felt252 = 'BAD_PUBLICATION';
         pub const REPORT_PUBLISHED: felt252 = 'REPORT_PUBLISHED';
+        pub const APPROVAL_FAILED: felt252 = 'APPROVAL_FAILED';
         pub const BAD_SEQUENCE: felt252 = 'BAD_SEQUENCE';
         pub const ZERO_BATCH_DIGEST: felt252 = 'ZERO_BATCH_DIGEST';
     }
@@ -134,12 +135,14 @@ pub mod CanaryPublicationHelper {
                 !self.published_report_ids.entry(report_id_hash).read(), errors::REPORT_PUBLISHED,
             );
 
-            // The pool has already withdrawn the declared open-note amount to
-            // this helper. Approve that exact amount and return no other funds.
-            IErc20Dispatcher { contract_address: token }
-                .approve(pool_address, u256 { low: amount.into(), high: 0 });
-
             self.published_report_ids.entry(report_id_hash).write(true);
+
+            // Consume the report before calling the caller-supplied token. A
+            // failed/reverted approval rolls this effect back atomically.
+            let approved = IErc20Dispatcher { contract_address: token }
+                .approve(pool_address, u256 { low: amount.into(), high: 0 });
+            assert(approved, errors::APPROVAL_FAILED);
+
             self
                 .emit(
                     ReportPublished {

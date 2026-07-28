@@ -25,6 +25,86 @@ trait ITestToken<TState> {
     fn allowance(self: @TState, owner: ContractAddress, spender: ContractAddress) -> u256;
 }
 
+#[starknet::interface]
+trait IFalseReturnToken<TState> {
+    fn approve(ref self: TState, spender: ContractAddress, amount: u256) -> bool;
+}
+
+#[starknet::contract]
+mod FalseReturnToken {
+    use starknet::ContractAddress;
+
+    #[storage]
+    struct Storage {}
+
+    #[abi(embed_v0)]
+    impl FalseReturnTokenImpl of super::IFalseReturnToken<ContractState> {
+        fn approve(ref self: ContractState, spender: ContractAddress, amount: u256) -> bool {
+            let _ = spender;
+            let _ = amount;
+            false
+        }
+    }
+}
+
+#[starknet::interface]
+trait IReentrantToken<TState> {
+    fn approve(ref self: TState, spender: ContractAddress, amount: u256) -> bool;
+    fn set_helper(ref self: TState, helper_address: ContractAddress);
+    fn callback_was_rejected(self: @TState) -> bool;
+}
+
+#[starknet::contract]
+mod ReentrantToken {
+    use starknet::storage::{StoragePointerReadAccess, StoragePointerWriteAccess};
+    use starknet::syscalls::call_contract_syscall;
+    use starknet::{ContractAddress, get_contract_address};
+    use strk20_invoke_helper::publication::CANARY_PUBLISH_DOMAIN_HASH;
+    use super::{
+        AMOUNT, ARTIFACT_SHA256_HIGH, ARTIFACT_SHA256_LOW, AUTHOR_PUBLIC_KEY_HASH, NOTE_ID,
+        REPORT_ID_HASH,
+    };
+
+    #[storage]
+    struct Storage {
+        helper_address: ContractAddress,
+        entered: bool,
+        callback_was_rejected: bool,
+    }
+
+    #[abi(embed_v0)]
+    impl ReentrantTokenImpl of super::IReentrantToken<ContractState> {
+        fn approve(ref self: ContractState, spender: ContractAddress, amount: u256) -> bool {
+            let _ = spender;
+            let _ = amount;
+            if !self.entered.read() {
+                self.entered.write(true);
+                let token_and_pool = get_contract_address();
+                let callback_calldata = array![
+                    CANARY_PUBLISH_DOMAIN_HASH, REPORT_ID_HASH, ARTIFACT_SHA256_HIGH.into(),
+                    ARTIFACT_SHA256_LOW.into(), AUTHOR_PUBLIC_KEY_HASH, token_and_pool.into(),
+                    AMOUNT.into(), token_and_pool.into(), NOTE_ID,
+                ];
+                let callback = call_contract_syscall(
+                    self.helper_address.read(),
+                    selector!("privacy_invoke"),
+                    callback_calldata.span(),
+                );
+                self.callback_was_rejected.write(callback.is_err());
+            }
+            true
+        }
+
+        fn set_helper(ref self: ContractState, helper_address: ContractAddress) {
+            self.helper_address.write(helper_address);
+        }
+
+        fn callback_was_rejected(self: @ContractState) -> bool {
+            self.callback_was_rejected.read()
+        }
+    }
+}
+
 #[starknet::contract]
 mod TestToken {
     use starknet::storage::{
@@ -64,8 +144,26 @@ fn deploy_token() -> ITestTokenDispatcher {
     ITestTokenDispatcher { contract_address }
 }
 
-fn deploy_helper() -> ICanaryPublicationHelperDispatcher {
-    let constructor_calldata = array![POOL, OPERATOR, OPERATOR_ATTESTATION_PUBLIC_KEY];
+fn deploy_false_return_token() -> ContractAddress {
+    let (contract_address, _) = deploy_syscall(
+        FalseReturnToken::TEST_CLASS_HASH.try_into().unwrap(), 0, array![].span(), false,
+    )
+        .unwrap_syscall();
+    contract_address
+}
+
+fn deploy_reentrant_token() -> IReentrantTokenDispatcher {
+    let (contract_address, _) = deploy_syscall(
+        ReentrantToken::TEST_CLASS_HASH.try_into().unwrap(), 0, array![].span(), false,
+    )
+        .unwrap_syscall();
+    IReentrantTokenDispatcher { contract_address }
+}
+
+fn deploy_helper_for_pool(pool_address: ContractAddress) -> ICanaryPublicationHelperDispatcher {
+    let constructor_calldata = array![
+        pool_address.into(), OPERATOR, OPERATOR_ATTESTATION_PUBLIC_KEY,
+    ];
     let (contract_address, _) = deploy_syscall(
         CanaryPublicationHelper::TEST_CLASS_HASH.try_into().unwrap(),
         0,
@@ -74,6 +172,10 @@ fn deploy_helper() -> ICanaryPublicationHelperDispatcher {
     )
         .unwrap_syscall();
     ICanaryPublicationHelperDispatcher { contract_address }
+}
+
+fn deploy_helper() -> ICanaryPublicationHelperDispatcher {
+    deploy_helper_for_pool(address(POOL))
 }
 
 fn publish_calldata(
@@ -201,6 +303,71 @@ fn pool_publish_approves_and_returns_exact_open_note_then_emits_and_marks_report
         token.allowance(helper.contract_address, address(POOL)),
         u256 { low: AMOUNT.into(), high: 0 },
     );
+    assert(helper.is_report_published(REPORT_ID_HASH), 'publish not consumed');
+    assert_eq!(
+        pop_log(helper.contract_address),
+        Some(
+            CanaryPublicationHelper::Event::ReportPublished(
+                CanaryPublicationHelper::ReportPublished {
+                    report_id_hash: REPORT_ID_HASH,
+                    artifact_sha256_high: ARTIFACT_SHA256_HIGH,
+                    artifact_sha256_low: ARTIFACT_SHA256_LOW,
+                    author_public_key_hash: AUTHOR_PUBLIC_KEY_HASH,
+                },
+            ),
+        ),
+    );
+    assert_eq!(pop_log_raw(helper.contract_address), None);
+}
+
+#[test]
+fn false_returning_approve_reverts_without_consuming_report_or_emitting_event() {
+    let token = deploy_false_return_token();
+    let helper = deploy_helper();
+    set_contract_address(address(POOL));
+    let calldata = publish_calldata(
+        CANARY_PUBLISH_DOMAIN_HASH,
+        REPORT_ID_HASH,
+        ARTIFACT_SHA256_HIGH,
+        ARTIFACT_SHA256_LOW,
+        AUTHOR_PUBLIC_KEY_HASH,
+        token,
+        AMOUNT,
+        address(POOL),
+        NOTE_ID,
+    );
+
+    assert(
+        call_contract_syscall(helper.contract_address, selector!("privacy_invoke"), calldata.span())
+            .is_err(),
+        'false approve accepted',
+    );
+    assert(!helper.is_report_published(REPORT_ID_HASH), 'false approve consumed');
+    assert_eq!(pop_log_raw(helper.contract_address), None);
+}
+
+#[test]
+fn replay_guard_is_consumed_before_token_callback_and_only_outer_publish_emits() {
+    let token = deploy_reentrant_token();
+    let helper = deploy_helper_for_pool(token.contract_address);
+    token.set_helper(helper.contract_address);
+    set_contract_address(token.contract_address);
+
+    let deposits = helper
+        .privacy_invoke(
+            CANARY_PUBLISH_DOMAIN_HASH,
+            REPORT_ID_HASH,
+            ARTIFACT_SHA256_HIGH,
+            ARTIFACT_SHA256_LOW,
+            AUTHOR_PUBLIC_KEY_HASH,
+            token.contract_address,
+            AMOUNT,
+            token.contract_address,
+            NOTE_ID,
+        );
+
+    assert(token.callback_was_rejected(), 'callback replay accepted');
+    assert_eq!(deposits.len(), 1);
     assert(helper.is_report_published(REPORT_ID_HASH), 'publish not consumed');
     assert_eq!(
         pop_log(helper.contract_address),
