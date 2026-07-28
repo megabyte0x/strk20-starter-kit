@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { isSignedSignalBatchArtifactStructure } from "@/domain/availability";
+import {
+  isSignedSignalBatchArtifactStructure,
+  verifySignedBatchChain,
+  type SignatureVerifier,
+} from "@/domain/availability";
 import { canonicalJson, sha256Hex } from "@/domain/canonical";
 import { cidV1FromSha256Hex, feltPairFromSha256Hex } from "@/domain/cid";
 import type { SignedSignalBatchArtifact } from "@/domain/types";
@@ -187,6 +191,27 @@ function validSignedArtifact(value: unknown): value is SignedSignalBatchArtifact
   return true;
 }
 
+function snapshotSignedArtifact(value: unknown): SignedSignalBatchArtifact {
+  if (!validSignedArtifact(value)) {
+    throw new Error("Invalid signed signal batch artifact");
+  }
+  const snapshot = JSON.parse(canonicalJson(value)) as unknown;
+  if (!validSignedArtifact(snapshot)) {
+    throw new Error("Invalid signed signal batch artifact");
+  }
+  return snapshot;
+}
+
+function verifiesSignedChain(
+  artifacts: readonly SignedSignalBatchArtifact[],
+  operatorPublicKey: string,
+  signatureVerifier: SignatureVerifier | undefined,
+): boolean {
+  return signatureVerifier === undefined
+    ? verifySignedBatchChain(artifacts, operatorPublicKey)
+    : verifySignedBatchChain(artifacts, operatorPublicKey, signatureVerifier);
+}
+
 function serializedLedgerOperation<T>(
   ledgerPath: string,
   operation: () => Promise<T>,
@@ -275,7 +300,12 @@ function verifyRecord(
   }
 }
 
-function parseLedger(raw: string, configuredHelperAddress: string): FinalizedSignalLedger {
+function parseLedger(
+  raw: string,
+  configuredHelperAddress: string,
+  operatorPublicKey: string,
+  signatureVerifier: SignatureVerifier | undefined,
+): FinalizedSignalLedger {
   let value: unknown;
   try {
     value = JSON.parse(raw);
@@ -296,6 +326,15 @@ function parseLedger(raw: string, configuredHelperAddress: string): FinalizedSig
       verifyRecord(value.entries[index], index, entries[index - 1], configuredHelperAddress),
     );
   }
+  if (
+    !verifiesSignedChain(
+      entries.map((entry) => entry.artifact),
+      operatorPublicKey,
+      signatureVerifier,
+    )
+  ) {
+    throw malformedLedger();
+  }
   return { version: LEDGER_VERSION, entries };
 }
 
@@ -303,10 +342,8 @@ function makeRecord(
   input: FinalizeSignalBatchInput,
   helperAddress: string,
 ): FinalizedSignalBatchRecord {
-  if (!validSignedArtifact(input.artifact)) {
-    throw new Error("Invalid signed signal batch artifact");
-  }
-  const artifactSha256 = sha256Hex(input.artifact);
+  const artifact = snapshotSignedArtifact(input.artifact);
+  const artifactSha256 = sha256Hex(artifact);
   if (!SHA256_DIGEST.test(input.artifactSha256) || input.artifactSha256 !== artifactSha256) {
     throw new Error("Artifact SHA mismatch");
   }
@@ -320,7 +357,7 @@ function makeRecord(
   if (event.emitter !== helperAddress) {
     throw new Error("Event emitter mismatch");
   }
-  if (event.sequence !== `0x${input.artifact.batch.sequence.toString(16)}`) {
+  if (event.sequence !== `0x${artifact.batch.sequence.toString(16)}`) {
     throw new Error("Event sequence mismatch");
   }
 
@@ -331,8 +368,8 @@ function makeRecord(
   ) {
     throw new Error("Event digest mismatch");
   }
-  const [expectedPreviousHigh, expectedPreviousLow] = input.artifact.batch.previousBatchSha256
-    ? normalizedDigestPair(input.artifact.batch.previousBatchSha256)
+  const [expectedPreviousHigh, expectedPreviousLow] = artifact.batch.previousBatchSha256
+    ? normalizedDigestPair(artifact.batch.previousBatchSha256)
     : (["0x0", "0x0"] as const);
   if (
     event.previousBatchSha256High !== expectedPreviousHigh ||
@@ -342,7 +379,7 @@ function makeRecord(
   }
 
   return {
-    artifact: input.artifact,
+    artifact,
     artifactSha256,
     artifactCid,
     transactionHash,
@@ -354,14 +391,24 @@ function makeRecord(
 export class FileFinalizedBatchStore implements FinalizedSignalReader {
   private readonly ledgerPath: string;
   private readonly helperAddress: string;
+  private readonly operatorPublicKey: string;
 
-  constructor(dataDirectory: string, helperAddress: FeltInput) {
+  constructor(
+    dataDirectory: string,
+    helperAddress: FeltInput,
+    operatorAttestationPublicKey: FeltInput,
+    private readonly signatureVerifier?: SignatureVerifier,
+  ) {
     this.ledgerPath = path.join(
       path.normalize(path.resolve(dataDirectory)),
       "batches",
       "finalized.json",
     );
     this.helperAddress = normalizeNonzeroFelt(helperAddress, "helper address");
+    this.operatorPublicKey = normalizeNonzeroFelt(
+      operatorAttestationPublicKey,
+      "operator attestation public key",
+    );
   }
 
   latest(): Promise<SignedSignalBatchArtifact | null> {
@@ -372,9 +419,14 @@ export class FileFinalizedBatchStore implements FinalizedSignalReader {
   }
 
   finalize(input: FinalizeSignalBatchInput): Promise<void> {
+    let record: FinalizedSignalBatchRecord;
+    try {
+      record = makeRecord(input, this.helperAddress);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     return this.serialized(async () => {
       const ledger = await this.readLedger();
-      const record = makeRecord(input, this.helperAddress);
       const sequence = record.artifact.batch.sequence;
 
       if (sequence < ledger.entries.length) {
@@ -391,6 +443,19 @@ export class FileFinalizedBatchStore implements FinalizedSignalReader {
         record.artifact.batch.previousBatchSha256 !== expectedPreviousDigest(previous)
       ) {
         throw new Error(`Signed-artifact linkage gap at sequence ${sequence}`);
+      }
+      const candidateChain = [
+        ...ledger.entries.map((entry) => entry.artifact),
+        record.artifact,
+      ];
+      if (
+        !verifiesSignedChain(
+          candidateChain,
+          this.operatorPublicKey,
+          this.signatureVerifier,
+        )
+      ) {
+        throw new Error("Invalid signal batch attestation chain");
       }
       ledger.entries.push(record);
       await this.writeLedger(ledger);
@@ -409,7 +474,12 @@ export class FileFinalizedBatchStore implements FinalizedSignalReader {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyLedger();
       throw error;
     }
-    return parseLedger(raw, this.helperAddress);
+    return parseLedger(
+      raw,
+      this.helperAddress,
+      this.operatorPublicKey,
+      this.signatureVerifier,
+    );
   }
 
   private async writeLedger(ledger: FinalizedSignalLedger): Promise<void> {

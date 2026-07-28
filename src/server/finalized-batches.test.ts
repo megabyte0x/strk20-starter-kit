@@ -3,6 +3,10 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
+import {
+  signalBatchAttestationMessage,
+  type SignatureVerifier,
+} from "@/domain/availability";
 import { sha256Hex } from "@/domain/canonical";
 import { cidV1FromSha256Hex, feltPairFromSha256Hex } from "@/domain/cid";
 import type { SignedSignalBatchArtifact } from "@/domain/types";
@@ -12,6 +16,11 @@ import {
 } from "./finalized-batches";
 
 const temporaryDirectories: string[] = [];
+const TEST_OPERATOR_PUBLIC_KEY = "0x777";
+const testSignatureVerifier: SignatureVerifier = (publicKey, messageHash, signature) =>
+  publicKey === TEST_OPERATOR_PUBLIC_KEY &&
+  signature.r === messageHash &&
+  signature.s === "0x1";
 
 afterEach(async () => {
   await Promise.all(
@@ -30,29 +39,42 @@ function artifact(
   previous: SignedSignalBatchArtifact | null,
   marker = "a",
 ): SignedSignalBatchArtifact {
+  const batch: SignedSignalBatchArtifact["batch"] = {
+    sequence,
+    previousBatchSha256: previous ? sha256Hex(previous) : null,
+    generatedAt: `2026-07-28T18:0${sequence}:00.000Z`,
+    votes: [
+      {
+        postId: `post-${marker}`,
+        direction: "up",
+        intentId: `intent-${marker}`,
+        walletAddress: `0x${sequence + 1}`,
+        signature: ["0x1", "0x2"],
+        chainId: "SN_SEPOLIA",
+        updatedAt: `2026-07-28T17:0${sequence}:00.000Z`,
+      },
+    ],
+    tipAggregates: [
+      { postId: `post-${marker}`, tipBoost: 1, walletTipPoints: [1], tipsOpen: true },
+    ],
+  };
   return {
     version: "canary-signed-signal-batch-v1",
-    batch: {
-      sequence,
-      previousBatchSha256: previous ? sha256Hex(previous) : null,
-      generatedAt: `2026-07-28T18:0${sequence}:00.000Z`,
-      votes: [
-        {
-          postId: `post-${marker}`,
-          direction: "up",
-          intentId: `intent-${marker}`,
-          walletAddress: `0x${sequence + 1}`,
-          signature: ["0x1", "0x2"],
-          chainId: "SN_SEPOLIA",
-          updatedAt: `2026-07-28T17:0${sequence}:00.000Z`,
-        },
-      ],
-      tipAggregates: [
-        { postId: `post-${marker}`, tipBoost: 1, walletTipPoints: [1], tipsOpen: true },
-      ],
-    },
-    attestation: { r: `0x${sequence + 3}`, s: `0x${sequence + 4}` },
+    batch,
+    attestation: { r: signalBatchAttestationMessage(batch), s: "0x1" },
   };
+}
+
+function finalizedStore(
+  directory: string,
+  helperAddress: string = "0xabc",
+): FileFinalizedBatchStore {
+  return new FileFinalizedBatchStore(
+    directory,
+    helperAddress,
+    TEST_OPERATOR_PUBLIC_KEY,
+    testSignatureVerifier,
+  );
 }
 
 function rpcFelt(value: string | number | bigint): string {
@@ -100,7 +122,7 @@ test("latest returns only atomically finalized artifacts and round-trips normali
   const first = artifact(0, null);
   const digest = sha256Hex(first);
   const [high, low] = feltPairFromSha256Hex(digest);
-  const store = new FileFinalizedBatchStore(directory, "0X0000000000000ABC");
+  const store = finalizedStore(directory, "0X0000000000000ABC");
 
   assert.equal(await store.latest(), null);
   await store.finalize(finalizeInput(first));
@@ -133,8 +155,8 @@ test("serializes multiple instances sharing a ledger path without losing an appe
   const directory = await makeDirectory();
   const first = artifact(0, null, "first");
   const second = artifact(1, first, "second");
-  const firstStore = new FileFinalizedBatchStore(directory, "0xabc");
-  const secondStore = new FileFinalizedBatchStore(path.join(directory, "nested", ".."), "0x0abc");
+  const firstStore = finalizedStore(directory);
+  const secondStore = finalizedStore(path.join(directory, "nested", ".."), "0x0abc");
 
   await Promise.all([
     firstStore.finalize(finalizeInput(first)),
@@ -149,7 +171,7 @@ test("an exact retry is idempotent while a conflicting duplicate sequence is rej
   const directory = await makeDirectory();
   const first = artifact(0, null);
   const input = finalizeInput(first);
-  const store = new FileFinalizedBatchStore(directory, "0xabc");
+  const store = finalizedStore(directory);
 
   await store.finalize(input);
   await store.finalize(input);
@@ -164,7 +186,7 @@ test("an exact retry is idempotent while a conflicting duplicate sequence is rej
 
 test("rejects sequence and signed-artifact linkage gaps", async () => {
   const directory = await makeDirectory();
-  const store = new FileFinalizedBatchStore(directory, "0xabc");
+  const store = finalizedStore(directory);
   const first = artifact(0, null);
   const gap = artifact(2, first, "gap");
 
@@ -206,7 +228,7 @@ test("rejects digest, previous digest, event sequence, and emitter mismatches", 
 
   for (const [expected, mutate] of cases) {
     const directory = await makeDirectory();
-    const store = new FileFinalizedBatchStore(directory, "0xabc");
+    const store = finalizedStore(directory);
     await assert.rejects(
       store.finalize(mutate(finalizeInput(artifact(0, null)))),
       new RegExp(expected, "i"),
@@ -222,21 +244,21 @@ test("rejects artifact SHA/CID mismatches and invalid transaction/helper fields"
 
   {
     const directory = await makeDirectory();
-    const store = new FileFinalizedBatchStore(directory, "0xabc");
+    const store = finalizedStore(directory);
     cases.push(["artifact SHA", () => store.finalize(finalizeInput(first, {
       artifactSha256: `0x${"22".repeat(32)}`,
     }))]);
   }
   {
     const directory = await makeDirectory();
-    const store = new FileFinalizedBatchStore(directory, "0xabc");
+    const store = finalizedStore(directory);
     cases.push(["artifact CID", () => store.finalize(finalizeInput(first, {
       artifactCid: cidV1FromSha256Hex(`0x${"33".repeat(32)}`),
     }))]);
   }
   {
     const directory = await makeDirectory();
-    const store = new FileFinalizedBatchStore(directory, "0xabc");
+    const store = finalizedStore(directory);
     cases.push(["transaction hash", () => store.finalize(finalizeInput(first, {
       transactionHash: "accepted-but-not-a-felt",
     }))]);
@@ -246,15 +268,29 @@ test("rejects artifact SHA/CID mismatches and invalid transaction/helper fields"
     await assert.rejects(operation(), new RegExp(expected, "i"));
   }
   assert.throws(
-    () => new FileFinalizedBatchStore("/tmp/not-used", "not-a-helper"),
+    () => new FileFinalizedBatchStore(
+      "/tmp/not-used",
+      "not-a-helper",
+      TEST_OPERATOR_PUBLIC_KEY,
+      testSignatureVerifier,
+    ),
     /helper address/i,
+  );
+  assert.throws(
+    () => new FileFinalizedBatchStore(
+      "/tmp/not-used",
+      "0xabc",
+      "not-an-operator-key",
+      testSignatureVerifier,
+    ),
+    /operator attestation public key/i,
   );
   assert.equal(digest.length, 66);
 });
 
 test("rejects a structurally valid artifact with duplicate snapshot identities", async () => {
   const directory = await makeDirectory();
-  const store = new FileFinalizedBatchStore(directory, "0xabc");
+  const store = finalizedStore(directory);
   const malformed = artifact(0, null);
   malformed.batch.votes.push({
     ...malformed.batch.votes[0],
@@ -269,9 +305,80 @@ test("rejects a structurally valid artifact with duplicate snapshot identities",
   );
 });
 
+test("rejects an invalid operator attestation before appending", async () => {
+  const directory = await makeDirectory();
+  const store = finalizedStore(directory);
+  const forged = artifact(0, null);
+  forged.attestation.s = "0x2";
+
+  await assert.rejects(
+    store.finalize(finalizeInput(forged)),
+    /invalid signal batch attestation chain/i,
+  );
+  assert.equal(await store.latest(), null);
+});
+
+test("re-verifies a persisted attestation after restart", async () => {
+  const directory = await makeDirectory();
+  const first = artifact(0, null);
+  await finalizedStore(directory).finalize(finalizeInput(first));
+  const ledger = await readLedger(directory);
+  const entry = ledger.entries[0] as unknown as {
+    artifact: SignedSignalBatchArtifact;
+    artifactSha256: string;
+    artifactCid: string;
+    event: {
+      batchSha256High: string;
+      batchSha256Low: string;
+    };
+  };
+  entry.artifact.attestation.s = "0x2";
+  entry.artifactSha256 = sha256Hex(entry.artifact);
+  entry.artifactCid = cidV1FromSha256Hex(entry.artifactSha256);
+  const [high, low] = feltPairFromSha256Hex(entry.artifactSha256);
+  entry.event.batchSha256High = `0x${BigInt(high).toString(16)}`;
+  entry.event.batchSha256Low = `0x${BigInt(low).toString(16)}`;
+  await writeFile(
+    path.join(directory, "batches", "finalized.json"),
+    `${JSON.stringify(ledger)}\n`,
+  );
+
+  await assert.rejects(
+    finalizedStore(directory).latest(),
+    /malformed finalized batch ledger/i,
+  );
+});
+
+test("snapshots artifact and event input before queued asynchronous work", async () => {
+  const directory = await makeDirectory();
+  const first = artifact(0, null, "first");
+  const second = artifact(1, first, "second");
+  const expectedSecond = JSON.parse(JSON.stringify(second)) as SignedSignalBatchArtifact;
+  const firstStore = finalizedStore(directory);
+  const secondStore = finalizedStore(path.join(directory, "nested", ".."));
+  const firstWrite = firstStore.finalize(finalizeInput(first));
+  const mutableInput = finalizeInput(second, { transactionHash: "0x0de" });
+
+  const secondWrite = secondStore.finalize(mutableInput);
+  mutableInput.artifact.batch.votes[0].intentId = "mutated-after-finalize";
+  mutableInput.artifact.attestation.s = "0x2";
+  mutableInput.event.batchSha256Low = "0x1";
+  mutableInput.event.emitter = "0xdef";
+  mutableInput.transactionHash = "0xfff";
+  await Promise.all([firstWrite, secondWrite]);
+
+  assert.deepEqual(await firstStore.latest(), expectedSecond);
+  const ledger = await readLedger(directory);
+  assert.equal(ledger.entries[1].transactionHash, "0xde");
+  assert.equal(
+    JSON.stringify(ledger.entries[1]).includes("mutated-after-finalize"),
+    false,
+  );
+});
+
 test("fails closed on a corrupt existing ledger for reads and appends", async () => {
   const directory = await makeDirectory();
-  const store = new FileFinalizedBatchStore(directory, "0xabc");
+  const store = finalizedStore(directory);
   const first = artifact(0, null);
   await store.finalize(finalizeInput(first));
   const ledger = await readLedger(directory);
