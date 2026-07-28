@@ -40,6 +40,10 @@ type SignatureVerifier = (
   signature: StarkSignature,
 ) => boolean;
 
+export type AvailabilityRuntimeConfig =
+  | { mode: "demo"; publicationHelperAddress?: string }
+  | { mode: "real"; publicationHelperAddress: string };
+
 interface ServiceOptions {
   repository: FileRepository;
   contentStore: ContentStore;
@@ -49,6 +53,7 @@ interface ServiceOptions {
   serverSecret: string;
   chainId: string;
   commitmentConfig: CommitmentRuntimeConfig;
+  availabilityConfig: AvailabilityRuntimeConfig;
   now?: () => Date;
   signatureVerifier?: SignatureVerifier;
 }

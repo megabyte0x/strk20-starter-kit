@@ -67,6 +67,11 @@ async function fixture(options: {
       tokenAddress: organization.rewardTokenAddress,
       amount: "0x1",
     },
+    availabilityConfig: {
+      mode: "real",
+      publicationHelperAddress:
+        "0x0000000000000000000000000000000000000000000000000000000000000444",
+    },
     now: options.now,
     signatureVerifier: (_publicKey, _messageHash, signature) => signature.s === "0x1",
   });

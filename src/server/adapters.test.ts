@@ -36,7 +36,7 @@ test("runtime mode keeps a configured local service in explicit demo mode", () =
     process.env.CANARY_DEMO_MODE = "true";
     assert.equal(canaryRuntimeMode(), "demo");
     process.env.CANARY_DEMO_MODE = "false";
-    assert.equal(canaryRuntimeMode(), "service");
+    assert.equal(canaryRuntimeMode(), "real");
   } finally {
     if (previous === undefined) delete process.env.CANARY_DEMO_MODE;
     else process.env.CANARY_DEMO_MODE = previous;

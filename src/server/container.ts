@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { CommitmentRuntimeConfig } from "@/contracts/canaryCommitment";
 import type { Organization } from "@/domain/types";
+import { validateAndParseAddress } from "starknet";
 import {
   DemoCommitmentVerifier,
   DemoStrk20Reconciler,
@@ -9,10 +10,25 @@ import {
   HttpStrk20Reconciler,
   HttpWalletVoteVerifier,
 } from "./adapters";
-import { CanaryService } from "./canary-service";
+import { CanaryService, type AvailabilityRuntimeConfig } from "./canary-service";
 import { LocalContentAddressedStore } from "./content-store";
 import { FileRepository } from "./file-repository";
+import { KuboReplicationTarget } from "./ipfs-store";
 import type { ChainCommitmentVerifier, ContentStore, Strk20Reconciler, WalletVoteVerifier } from "./ports";
+import { ReplicatingContentStore } from "./replicating-store";
+
+export type AvailabilityRuntimeMode = AvailabilityRuntimeConfig["mode"];
+
+export interface AvailabilityEnvironment {
+  CANARY_PUBLICATION_HELPER_ADDRESS?: string;
+  NEXT_PUBLIC_CANARY_PUBLICATION_HELPER_ADDRESS?: string;
+}
+
+interface ContentStoreSelectionOptions {
+  dataDirectory: string;
+  ipfsApiUrl?: string;
+  contentStore?: ContentStore;
+}
 
 export interface CanaryServiceFactoryOptions {
   dataDirectory: string;
@@ -20,12 +36,75 @@ export interface CanaryServiceFactoryOptions {
   serverSecret: string;
   chainId: string;
   commitmentConfig: CommitmentRuntimeConfig;
+  availabilityConfig: AvailabilityRuntimeConfig;
   commitmentVerifier: ChainCommitmentVerifier;
   reconciler: Strk20Reconciler;
   walletVoteVerifier: WalletVoteVerifier;
   contentStore?: ContentStore;
+  ipfsApiUrl?: string;
   now?: () => Date;
   signatureVerifier?: ConstructorParameters<typeof CanaryService>[0]["signatureVerifier"];
+}
+
+function normalizePublicationHelperAddress(value: string | undefined, name: string): string {
+  if (!value) throw new Error(`${name} is required`);
+  if (!/^0x[0-9a-f]+$/i.test(value)) {
+    throw new Error(`${name} must be a nonzero Starknet hexadecimal address`);
+  }
+
+  let normalized: string;
+  try {
+    normalized = validateAndParseAddress(value);
+  } catch {
+    throw new Error(`${name} must be a nonzero Starknet hexadecimal address`);
+  }
+  if (BigInt(normalized) === 0n) {
+    throw new Error(`${name} must be a nonzero Starknet hexadecimal address`);
+  }
+  return normalized;
+}
+
+export function buildAvailabilityRuntimeConfig(
+  mode: AvailabilityRuntimeMode,
+  environment: AvailabilityEnvironment,
+): AvailabilityRuntimeConfig {
+  const serverValue = environment.CANARY_PUBLICATION_HELPER_ADDRESS;
+  const browserValue = environment.NEXT_PUBLIC_CANARY_PUBLICATION_HELPER_ADDRESS;
+
+  if (mode === "demo" && !serverValue && !browserValue) return { mode };
+
+  const serverAddress = serverValue
+    ? normalizePublicationHelperAddress(serverValue, "CANARY_PUBLICATION_HELPER_ADDRESS")
+    : undefined;
+  const browserAddress = browserValue
+    ? normalizePublicationHelperAddress(
+        browserValue,
+        "NEXT_PUBLIC_CANARY_PUBLICATION_HELPER_ADDRESS",
+      )
+    : undefined;
+
+  if (mode === "real" && !serverAddress) {
+    throw new Error("CANARY_PUBLICATION_HELPER_ADDRESS is required");
+  }
+  if (mode === "real" && !browserAddress) {
+    throw new Error("NEXT_PUBLIC_CANARY_PUBLICATION_HELPER_ADDRESS is required");
+  }
+  if (serverAddress && browserAddress && serverAddress !== browserAddress) {
+    throw new Error("Server and browser publication helper addresses must match");
+  }
+
+  if (mode === "real") {
+    return { mode, publicationHelperAddress: serverAddress! };
+  }
+  return { mode, publicationHelperAddress: serverAddress ?? browserAddress };
+}
+
+export function selectContentStore(options: ContentStoreSelectionOptions): ContentStore {
+  if (options.contentStore) return options.contentStore;
+  const rootDirectory = path.join(options.dataDirectory, "cas");
+  const ipfsApiUrl = options.ipfsApiUrl?.trim();
+  if (!ipfsApiUrl) return new LocalContentAddressedStore(rootDirectory);
+  return new ReplicatingContentStore(rootDirectory, new KuboReplicationTarget(ipfsApiUrl));
 }
 
 export function createCanaryService(options: CanaryServiceFactoryOptions): CanaryService {
@@ -35,13 +114,14 @@ export function createCanaryService(options: CanaryServiceFactoryOptions): Canar
   );
   return new CanaryService({
     repository,
-    contentStore: options.contentStore ?? new LocalContentAddressedStore(path.join(options.dataDirectory, "cas")),
+    contentStore: selectContentStore(options),
     commitmentVerifier: options.commitmentVerifier,
     reconciler: options.reconciler,
     walletVoteVerifier: options.walletVoteVerifier,
     serverSecret: options.serverSecret,
     chainId: options.chainId,
     commitmentConfig: options.commitmentConfig,
+    availabilityConfig: options.availabilityConfig,
     now: options.now,
     signatureVerifier: options.signatureVerifier,
   });
@@ -49,8 +129,8 @@ export function createCanaryService(options: CanaryServiceFactoryOptions): Canar
 
 let service: CanaryService | undefined;
 
-export function canaryRuntimeMode(): "demo" | "service" {
-  return process.env.CANARY_DEMO_MODE === "true" ? "demo" : "service";
+export function canaryRuntimeMode(): AvailabilityRuntimeMode {
+  return process.env.CANARY_DEMO_MODE === "true" ? "demo" : "real";
 }
 
 function configuredCommitmentConfig(organization: Organization, demoMode: boolean): CommitmentRuntimeConfig {
@@ -80,6 +160,15 @@ function configuredCommitmentConfig(organization: Organization, demoMode: boolea
 export function getCanaryService(): CanaryService {
   if (service) return service;
   const demoMode = canaryRuntimeMode() === "demo";
+  const availabilityConfig = buildAvailabilityRuntimeConfig(
+    demoMode ? "demo" : "real",
+    {
+      CANARY_PUBLICATION_HELPER_ADDRESS:
+        process.env.CANARY_PUBLICATION_HELPER_ADDRESS,
+      NEXT_PUBLIC_CANARY_PUBLICATION_HELPER_ADDRESS:
+        process.env.NEXT_PUBLIC_CANARY_PUBLICATION_HELPER_ADDRESS,
+    },
+  );
   const serverSecret = process.env.CANARY_SERVER_SECRET;
   if (!serverSecret) {
     throw new Error("CANARY_SERVER_SECRET is required");
@@ -104,6 +193,7 @@ export function getCanaryService(): CanaryService {
     serverSecret,
     chainId: process.env.CANARY_CHAIN_ID ?? "SN_SEPOLIA",
     commitmentConfig: configuredCommitmentConfig(organization, demoMode),
+    availabilityConfig,
     commitmentVerifier: demoMode
       ? new DemoCommitmentVerifier()
       : new HttpCommitmentVerifier(process.env.CANARY_CHAIN_VERIFIER_URL),
@@ -113,6 +203,7 @@ export function getCanaryService(): CanaryService {
     walletVoteVerifier: demoMode
       ? new DemoWalletVoteVerifier()
       : new HttpWalletVoteVerifier(process.env.CANARY_WALLET_VOTE_VERIFIER_URL),
+    ipfsApiUrl: process.env.CANARY_IPFS_API_URL,
   });
   return service;
 }
