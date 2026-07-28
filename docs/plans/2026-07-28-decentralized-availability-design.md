@@ -15,11 +15,11 @@ not depend on a single entity.
 Anyone with a Starknet RPC endpoint and any IPFS gateway can rebuild Canary's
 entire public feed — released reports, vote counts, rankings — and verify every
 byte, without trusting Canary's server. The server keeps its current role for
-writes (signature verification, org attestation); what decentralizes is the
-availability and verifiability of everything already public.
+writes (signature verification and operator attestation); what decentralizes is
+the availability and verifiability of everything already public.
 
 Out of scope: decentralizing write paths (on-chain vote submission, permissionless
-tip reconciliation). Encrypted, un-released reports never replicate anywhere.
+tip reconciliation). Encrypted, unreleased reports never replicate anywhere.
 
 ## Research basis
 
@@ -37,73 +37,199 @@ Surveyed every repo in the awesome-strk20 list (2026-07-28):
   better skeleton — same shape plus an event block.
 - The SDK's `ContractDiscoveryProvider` (pure-RPC state reconstruction)
   demonstrates the trust-minimized read posture Canary's rebuild script copies.
-- The Anonymous Whistleblower RFP prescribes: encrypted/released content on
-  IPFS/Arweave, referenced on-chain; "No server. Contract state is encrypted."
-  No code exists for this anywhere — Canary builds it first.
+- The Anonymous Whistleblower RFP prescribes encrypted/released content on
+  IPFS/Arweave, referenced on-chain. Canary applies that only to deliberately
+  public artifacts; encrypted envelopes remain local.
 
 ## Design
 
-### 1. On-chain anchor: publication helper (Cairo)
+### 1. Canonical released-report artifact
 
-A new versioned helper alongside the deployed commitment helper, started from the
-starter-kit skeleton, with two verbs:
+A report digest identifies one self-contained canonical JSON value, not a bare
+`PublicReportPackage`:
 
-- `publish_report` — called through the pool via `privacy_invoke` during the
-  author's release flow (pool is `msg.sender`, so publishing stays anonymous).
-  Emits `ReportPublished { report_id_hash, package_sha256_hi, package_sha256_lo,
-  author_public_key_hash }`. Domain tag `CANARY_PUBLISH:V1`; SHA-256 digests
-  split as `u256 { high, low }` (a digest exceeds felt252), matching the SDK's
-  packing convention.
-- `anchor_batch` — plain external function emitting `BatchAnchored { kind,
-  sequence, batch_sha256_hi, batch_sha256_lo, previous_batch_hash }`. Called by
-  the Canary operator on a schedule. Permissionless-safe in principle (bogus
-  digests fail signature checks on read) but operator-restricted initially to
-  avoid event spam.
+```ts
+interface ReleasedReportArtifact {
+  version: "canary-released-report-v1";
+  postId: string;
+  reportId: string;
+  organizationId: string;
+  reportHash: string;
+  authorPublicKey: string;
+  releaseSignature: StarkSignature;
+  publishedAt: string;
+  confirmationKind: ConfirmationKind;
+  publicPackage: PublicReportPackage;
+}
+```
 
-### 2. Content layer: IPFS beside the existing store
+The author still signs the existing
+`publishAuthorizationPayload({ reportId, reportHash, publicPackageHash })`.
+Embedding that signature and every other non-chain input lets a stranger verify
+the release and rebuild its feed entry without calling a Canary endpoint. The
+transaction hash is obtained from the matching chain event and is deliberately
+absent from the artifact, avoiding a circular digest.
 
-The `ContentStore` port gains an IPFS-backed implementation mirroring every
-released package and every batch file. The store already addresses by raw
-SHA-256, so the IPFS CIDv1 (raw codec, sha2-256) is derivable from the anchored
-digest — events never carry CID strings, and any mirror verifies fetched bytes
-against the chain. Canary pins via a pinning service plus its own node; anyone
-can re-pin. Public DTOs gain the CID so report pages can offer "verify
-independently."
+The client chooses `postId` and `publishedAt`, builds the artifact, and computes
+its digest before requesting the wallet anchor. The server reconstructs and
+validates the artifact from the publish request, including its IDs, timestamp,
+report fields, package hash, signature, and digest, and persists those exact
+client-selected values. It never regenerates either value after anchoring.
 
-Hard privacy invariant, enforced in code and tests: encrypted envelopes never
-reach the IPFS store. Only deliberately released packages and batch files do.
+All public artifact bytes are exactly `canonicalJson(value)` encoded as UTF-8,
+with no trailing newline. `sha256Hex(value)`, the local content key, the raw
+CIDv1 derivation, and the on-chain high/low digest pair therefore identify the
+same bytes.
 
-### 3. Votes and tips
+### 2. On-chain anchor: publication helper (Cairo)
 
-Batch files are canonical JSON, hash-chained (each includes the previous batch's
-digest, so gaps or rewrites are detectable), containing:
+A new versioned helper alongside the commitment helper has two write operations:
 
-- Tips: org-signed aggregates only — per-post tip-point buckets, already capped
-  and log-bucketed. Payer identities and exact amounts stay hidden; attested,
-  not proven — the unavoidable cost of private payments.
-- Votes: full signed records — post ID, direction, voter wallet address, and the
-  post-specific `signMessage` signature already collected. Recounts become
-  provable rather than attested. Decision (approved): voter wallet addresses
-  become public (the Snapshot model), with a clear "votes are public" notice in
-  the voting UI.
+- `publish_report`, called through the pool via `privacy_invoke` during the
+  author's release flow. It emits
+  `ReportPublished { report_id_hash, artifact_sha256_high,
+  artifact_sha256_low, author_public_key_hash }`. The raw values are in the
+  artifact; rebuild checks that `starknetKeccak(reportId)` and
+  `starknetKeccak(authorPublicKey)` equal the event hashes. Domain tag:
+  `CANARY_PUBLISH:V1`.
+- `anchor_batch(sequence, batch_sha256_high, batch_sha256_low)`, a plain
+  operator-only external function with exactly three arguments. It checks the
+  caller and the next sequence, emits `BatchAnchored` with the previous digest
+  read from contract storage, and only then advances sequence and digest state.
+  The caller never supplies the previous digest.
 
-### 4. Open rebuild path
+SHA-256 digests use a `(u128 high, u128 low)` pair because a digest exceeds
+felt252. The helper constructor stores the pool address, operator account
+address, and operator attestation public key. Public views expose the current
+sequence/digest and attestation key, so RPC plus the helper address is the
+complete verification interface. Attestation verification never depends on
+`/api/organizations` or another Canary endpoint.
 
-A documented spec plus a runnable `scripts/rebuild-feed.ts`: input = RPC URL +
-IPFS gateway; scans helper events, derives CIDs, fetches content, verifies
-author/vote/org signatures, recomputes `supportScore`/`hotScore` (already
-deterministic), and emits the feed. This proves the website is one reader among
-many.
+### 3. Signed full-snapshot signal batches
 
-### 5. Failure handling
+A batch CID/digest identifies this canonical JSON artifact:
 
-Replication is additive and never blocks core flows — failed pins/anchors queue
-and retry; the UI shows per-report replication status.
+```ts
+interface SignedSignalBatchArtifact {
+  version: "canary-signed-signal-batch-v1";
+  batch: SignalBatch;
+  attestation: StarkSignature;
+}
 
-### 6. Testing
+interface SignalBatch {
+  sequence: number;
+  previousBatchSha256: string | null;
+  generatedAt: string;
+  votes: PublicVoteRecord[];
+  tipAggregates: Array<{
+    postId: string;
+    tipBoost: number;
+    walletTipPoints: number[];
+    tipsOpen: boolean;
+  }>;
+}
+```
 
-- CID derivation matches store digests.
-- Batch hash-chain continuity (gap and rewrite detection).
-- Rebuild script reproduces the server feed byte-for-byte from fixtures.
-- Redaction tests assert envelopes and un-bucketed tip data can never enter the
+Each batch is a full snapshot, not a delta: it includes all then-provable vote
+records and one attested tip/routing row for every canonical post at assembly
+time. An anchored report newer than the latest snapshot deterministically starts
+with no votes, zero tip points/boost, and `tipsOpen: true` until the next batch.
+Payer identities and exact tip amounts remain private. Tip aggregates, including
+`tipsOpen`, are Canary-operator-attested; they are not organization-signed and
+are not presented as cryptographic payment proofs.
+
+The unsigned digest is `batchSha256 = sha256Hex(batch)`. The operator signs:
+
+```ts
+starkMessageHash({
+  action: "canary-signal-batch-attestation",
+  version: 1,
+  batchSha256,
+})
+```
+
+This is the precise `CANARY_SIGNAL_BATCH_ATTESTATION_V1` domain. The signature
+does not make its own message circular, while `sha256Hex(signedArtifact)` binds
+the signature and payload together for IPFS and the contract anchor.
+`previousBatchSha256` is `sha256Hex(previousSignedArtifact)`, not the unsigned
+batch digest. Chain verification therefore operates over signed artifacts.
+
+### 4. Finalized signal seam and canonical feed
+
+The latest accepted anchored signed batch is the only signal state visible in
+Canary's canonical public feed. Votes or tips accepted by the write repository
+after that batch remain pending until the next batch is anchored. A finalized
+batch ledger persists the signed artifact, digest, and accepted transaction/event
+metadata only after transaction acceptance; a reader exposes its latest verified
+snapshot to `CanaryService.listFeed` and to tests. This seam keeps the server
+reader and independent rebuild at one identical signal boundary.
+
+In real mode, a report enters the canonical feed only after the server verifies
+that its `anchorTransactionHash` is accepted and contains a matching
+`ReportPublished` event emitted by the configured helper for that artifact
+digest, report ID hash, and author-key hash. A transaction-hash string alone is
+not evidence. Pending or failed anchors may be retained for retry, but are
+excluded from canonical feed and post reads.
+
+Demo mode may continue to show explicitly local, non-verifiable reports and live
+signals. It never labels them chain-anchored and is outside the rebuild parity
+claim.
+
+### 5. Content layer: IPFS beside the existing store
+
+The content module has a narrow public-artifact interface with two adapters: the
+local content-addressed store and a replicating store backed by Kubo. It accepts
+only `ReleasedReportArtifact` and `SignedSignalBatchArtifact`. Both adapters use
+the same canonical bytes and verify that Kubo returns the raw CIDv1 derivable
+from the SHA-256 digest. Canary can pin through its configured node; anyone can
+re-pin from any gateway.
+
+The encrypted-envelope method stays local and outside the replication seam.
+Tests enforce that encrypted envelopes, exact tip amounts, payer HMACs, and tip
+transaction hashes cannot reach IPFS-bound bytes.
+
+### 6. Open rebuild path
+
+The runnable `scripts/rebuild-feed.ts` takes only an RPC URL, helper address, and
+IPFS gateway. It:
+
+1. scans `ReportPublished` and `BatchAnchored` events from the configured helper;
+2. derives raw CIDs, fetches canonical bytes, and checks each full artifact hash;
+3. checks raw report ID and author-key values against the report event hashes,
+   then verifies each existing author release signature;
+4. reads the operator attestation public key from the helper, verifies the latest
+   fully valid signed-batch chain (sequence, stored previous digest, artifact
+   continuity, event digest, and attestation), and verifies every vote signature;
+5. combines all verified report artifacts with the latest accepted batch snapshot
+   and applies the existing deterministic ranking functions and sort tie-breakers.
+
+Its acceptance test deep-compares the result with `CanaryService.listFeed` using
+the same report anchors and finalized batch boundary. No organization DTO or
+Canary server endpoint participates in verification.
+
+### 7. Failure handling
+
+Replication retries are additive because the canonical bytes and digest already
+exist locally. Anchoring is not optional for the real canonical feed: a missing,
+pending, reverted, or mismatched report anchor keeps the release out of that
+feed. Batch artifacts are persisted to the finalized ledger only after an
+accepted matching event; failed submissions leave repository signals pending
+for a later batch attempt.
+
+### 8. Testing and operational truth
+
+- CID derivation matches SHA-256 over canonical artifact bytes with no newline.
+- Released artifacts are self-contained; event hashes bind their report ID and
+  author public key; transaction hashes remain event metadata only.
+- Signed batch attestations use the domain-separated unsigned batch digest, and
+  chain continuity links full signed artifact digests.
+- Cairo tests cover the exact three-argument `anchor_batch`, caller/sequence
+  checks, stored previous digest emission, state advance, and key views using
+  Scarb 2.18.0 via `cd cairo && asdf exec scarb test` in this checkout.
+- Real-mode service tests exclude unanchored reports and unfinalized signals;
+  rebuild parity tests compare at the same finalized-anchor boundary.
+- Redaction tests assert envelopes and unbucketed tip data never enter the
   IPFS-bound path.
+- Documentation records a deployed publication-helper address only when one has
+  actually been deployed and recorded; otherwise rebuild usage requires an
+  explicit `--helper-address`.
