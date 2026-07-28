@@ -20,8 +20,16 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(normalize(value));
 }
 
+export function canonicalBytes(value: unknown): Uint8Array {
+  return new TextEncoder().encode(canonicalJson(value));
+}
+
+export function sha256HexBytes(bytes: Uint8Array): string {
+  return `0x${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
 export function sha256Hex(value: unknown): string {
-  return `0x${createHash("sha256").update(canonicalJson(value)).digest("hex")}`;
+  return sha256HexBytes(canonicalBytes(value));
 }
 
 export function starkMessageHash(value: unknown): string {
