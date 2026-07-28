@@ -10,6 +10,7 @@ import {
   isReleasedReportArtifactStructure,
   isSignedSignalBatchArtifactStructure,
 } from "@/domain/availability";
+import { cidV1FromSha256Hex } from "@/domain/cid";
 import type {
   CiphertextEnvelope,
   ReleasedReportArtifact,
@@ -43,7 +44,9 @@ export class LocalContentAddressedStore implements ContentStore {
       throw new TypeError("Invalid public availability artifact");
     }
     const bytes = canonicalBytes(artifact);
-    return this.putBytes("public", sha256HexBytes(bytes), bytes);
+    const digest = sha256HexBytes(bytes);
+    await this.putBytes("public", digest, bytes);
+    return { cid: cidV1FromSha256Hex(digest) };
   }
 
   private async putBytes(

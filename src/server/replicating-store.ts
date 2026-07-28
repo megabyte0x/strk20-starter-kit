@@ -32,6 +32,27 @@ const SHA256_DIGEST = /^0x[0-9a-f]{64}$/;
 const CANONICAL_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const REQUIRED_LEDGER_FIELDS = ["state", "attempts", "updatedAt", "cid"] as const;
 const ALLOWED_LEDGER_FIELDS = [...REQUIRED_LEDGER_FIELDS, "lastError"] as const;
+const PROCESS_LEDGER_QUEUES = new Map<string, Promise<void>>();
+
+function serializedLedgerOperation<T>(
+  ledgerPath: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const key = path.normalize(path.resolve(ledgerPath));
+  const predecessor = PROCESS_LEDGER_QUEUES.get(key) ?? Promise.resolve();
+  const run = predecessor.then(operation);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  PROCESS_LEDGER_QUEUES.set(key, tail);
+
+  return run.finally(() => {
+    if (PROCESS_LEDGER_QUEUES.get(key) === tail) {
+      PROCESS_LEDGER_QUEUES.delete(key);
+    }
+  });
+}
 
 function isPublicArtifact(value: unknown): value is PublicArtifact {
   try {
@@ -137,16 +158,17 @@ function safeErrorMessage(error: unknown): string {
 
 export class ReplicatingContentStore implements ContentStore {
   private readonly local: LocalContentAddressedStore;
+  private readonly rootDirectory: string;
   private readonly ledgerPath: string;
-  private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
-    private readonly rootDirectory: string,
+    rootDirectory: string,
     private readonly target: ReplicationTarget,
     private readonly now: () => Date = () => new Date(),
   ) {
-    this.local = new LocalContentAddressedStore(rootDirectory);
-    this.ledgerPath = path.join(rootDirectory, "replication.json");
+    this.rootDirectory = path.normalize(path.resolve(rootDirectory));
+    this.local = new LocalContentAddressedStore(this.rootDirectory);
+    this.ledgerPath = path.join(this.rootDirectory, "replication.json");
   }
 
   putEncryptedEnvelope(envelope: CiphertextEnvelope): Promise<{ cid: string }> {
@@ -164,6 +186,9 @@ export class ReplicatingContentStore implements ContentStore {
     const cid = cidV1FromSha256Hex(digest);
 
     const localResult = await this.local.putPublicArtifact(artifact);
+    if (localResult.cid !== cid) {
+      throw new Error(`Local artifact CID mismatch for ${digest}`);
+    }
     const storedBytes = await this.readLocalArtifact(digest, cid);
     if (!exactBytes(storedBytes, expectedBytes)) {
       throw new Error(`Local artifact canonical bytes mismatch for ${digest}`);
@@ -173,7 +198,7 @@ export class ReplicatingContentStore implements ContentStore {
       const ledger = await this.readLedger();
       await this.attemptReplication(ledger, digest, cid, storedBytes);
     });
-    return localResult;
+    return { cid };
   }
 
   async retryPending(): Promise<void> {
@@ -198,12 +223,7 @@ export class ReplicatingContentStore implements ContentStore {
   }
 
   private serialized<T>(operation: () => Promise<T>): Promise<T> {
-    const run = this.queue.then(operation);
-    this.queue = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
+    return serializedLedgerOperation(this.ledgerPath, operation);
   }
 
   private async attemptReplication(

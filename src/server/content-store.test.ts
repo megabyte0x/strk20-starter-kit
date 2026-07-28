@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
 import { canonicalBytes, sha256HexBytes } from "@/domain/canonical";
+import { cidV1FromSha256Hex } from "@/domain/cid";
+import type { ReleasedReportArtifact } from "@/domain/types";
 import { LocalContentAddressedStore } from "./content-store";
 
 const temporaryDirectories: string[] = [];
@@ -59,4 +61,42 @@ test("public package writes reject a corrupt file at the canonical digest path",
     /Content-addressed file integrity mismatch/,
   );
   assert.deepEqual(new Uint8Array(await readFile(storedPath)), truncatedBytes);
+});
+
+test("public artifacts return raw CIDv1 while keeping the local digest filename internal", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "canary-content-store-test-"));
+  temporaryDirectories.push(directory);
+  const rootDirectory = path.join(directory, "cas");
+  const store = new LocalContentAddressedStore(rootDirectory);
+  const artifact: ReleasedReportArtifact = {
+    version: "canary-released-report-v1",
+    postId: "post-1",
+    reportId: "report-1",
+    organizationId: "org-1",
+    reportHash: "0x123",
+    authorPublicKey: "0x456",
+    releaseSignature: { r: "0x1", s: "0x2" },
+    publishedAt: "2026-07-28T13:00:00.000Z",
+    confirmationKind: "chain",
+    publicPackage: {
+      title: "Public title",
+      summary: "Public summary",
+      body: "Public body",
+      evidence: [],
+    },
+  };
+  const bytes = canonicalBytes(artifact);
+  const digest = sha256HexBytes(bytes);
+
+  assert.deepEqual(await store.putPublicArtifact(artifact), {
+    cid: cidV1FromSha256Hex(digest),
+  });
+  assert.deepEqual(
+    new Uint8Array(
+      await readFile(
+        path.join(rootDirectory, "public", `sha256-${digest.slice(2)}.json`),
+      ),
+    ),
+    bytes,
+  );
 });

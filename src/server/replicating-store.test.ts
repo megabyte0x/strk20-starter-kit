@@ -172,7 +172,7 @@ test("successful replication records the deterministic raw CIDv1", async () => {
 
   const localResult = await store.putPublicArtifact(REPORT);
 
-  assert.deepEqual(localResult, { cid: `sha256-${digest.slice(2)}` });
+  assert.deepEqual(localResult, { cid });
   assert.deepEqual((await readLedger(directory))[digest], {
     state: "replicated",
     attempts: 1,
@@ -211,9 +211,7 @@ test("replication failure returns the durable local result and records failed", 
     () => new Date("2026-07-28T14:02:00.000Z"),
   );
 
-  assert.deepEqual(await store.putPublicArtifact(REPORT), {
-    cid: `sha256-${digest.slice(2)}`,
-  });
+  assert.deepEqual(await store.putPublicArtifact(REPORT), { cid: rawCid(bytes) });
   assert.deepEqual(await localArtifactBytes(directory, REPORT), bytes);
   assert.deepEqual((await readLedger(directory))[digest], {
     state: "failed",
@@ -329,6 +327,61 @@ test("concurrent artifact writes preserve every independent ledger record", asyn
   assert.deepEqual(
     Object.values(ledger).map((entry) => entry.state),
     ["replicated", "replicated", "replicated"],
+  );
+});
+
+test("two store instances serialize the same resolved ledger path without lost entries", async () => {
+  const directory = await makeDirectory();
+  const equivalentDirectory = path.join(directory, "nested", "..");
+  const order: string[] = [];
+  let releaseFirst!: () => void;
+  let firstStarted!: () => void;
+  let secondStarted!: () => void;
+  const firstStartedPromise = new Promise<void>((resolve) => {
+    firstStarted = resolve;
+  });
+  const releaseFirstPromise = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const secondStartedPromise = new Promise<void>((resolve) => {
+    secondStarted = resolve;
+  });
+  const firstStore = new ReplicatingContentStore(
+    directory,
+    targetFrom(async (bytes) => {
+      order.push("first:start");
+      firstStarted();
+      await releaseFirstPromise;
+      order.push("first:end");
+      return { cid: rawCid(bytes) };
+    }),
+  );
+  const secondStore = new ReplicatingContentStore(
+    equivalentDirectory,
+    targetFrom(async (bytes) => {
+      order.push("second:start");
+      secondStarted();
+      return { cid: rawCid(bytes) };
+    }),
+  );
+
+  const firstWrite = firstStore.putPublicArtifact(REPORT);
+  await firstStartedPromise;
+  const secondWrite = secondStore.putPublicArtifact(BATCH);
+  const secondEnteredBeforeRelease = await Promise.race([
+    secondStartedPromise.then(() => true),
+    new Promise<false>((resolve) => setTimeout(() => resolve(false), 100)),
+  ]);
+  releaseFirst();
+  await Promise.all([firstWrite, secondWrite]);
+
+  assert.equal(secondEnteredBeforeRelease, false);
+  assert.deepEqual(order, ["first:start", "first:end", "second:start"]);
+  assert.deepEqual(
+    Object.keys(await readLedger(directory)).sort(),
+    [REPORT, BATCH]
+      .map((artifact) => sha256HexBytes(canonicalBytes(artifact)))
+      .sort(),
   );
 });
 
