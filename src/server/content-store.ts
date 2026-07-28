@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   canonicalBytes,
@@ -34,12 +34,33 @@ export class LocalContentAddressedStore implements ContentStore {
     const cid = `sha256-${digestWithoutPrefix}`;
     const directory = path.join(this.rootDirectory, namespace);
     await mkdir(directory, { recursive: true });
-    await writeFile(path.join(directory, `${cid}.json`), bytes, {
-      mode: 0o600,
-      flag: "wx",
-    }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "EEXIST") throw error;
-    });
+    const storedPath = path.join(directory, `${cid}.json`);
+    try {
+      await writeFile(storedPath, bytes, {
+        mode: 0o600,
+        flag: "wx",
+      });
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") {
+        throw error;
+      }
+
+      let existingBytes: Uint8Array;
+      try {
+        existingBytes = new Uint8Array(await readFile(storedPath));
+      } catch (readError) {
+        throw new Error(`Content-addressed file integrity check failed for ${cid}`, {
+          cause: readError,
+        });
+      }
+
+      const matches =
+        existingBytes.length === bytes.length &&
+        existingBytes.every((byte, index) => byte === bytes[index]);
+      if (!matches) {
+        throw new Error(`Content-addressed file integrity mismatch for ${cid}`);
+      }
+    }
     return { cid };
   }
 }

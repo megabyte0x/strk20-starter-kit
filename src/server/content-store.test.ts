@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
@@ -37,4 +37,26 @@ test("public packages are stored as their exact canonical bytes without a traili
   assert.equal(storedBytes.at(-1), "}".charCodeAt(0));
   assert.notEqual(storedBytes.at(-1), "\n".charCodeAt(0));
   assert.equal(sha256HexBytes(storedBytes), expectedDigest);
+  assert.deepEqual(await store.putPublicPackage(value), { cid });
+});
+
+test("public package writes reject a corrupt file at the canonical digest path", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "canary-content-store-test-"));
+  temporaryDirectories.push(directory);
+  const rootDirectory = path.join(directory, "cas");
+  const publicDirectory = path.join(rootDirectory, "public");
+  const store = new LocalContentAddressedStore(rootDirectory);
+  const value = { a: "canonical", z: 1 };
+  const expectedBytes = canonicalBytes(value);
+  const cid = `sha256-${sha256HexBytes(expectedBytes).slice(2)}`;
+  const storedPath = path.join(publicDirectory, `${cid}.json`);
+  const truncatedBytes = expectedBytes.slice(0, -1);
+  await mkdir(publicDirectory, { recursive: true });
+  await writeFile(storedPath, truncatedBytes);
+
+  await assert.rejects(
+    store.putPublicPackage(value),
+    /Content-addressed file integrity mismatch/,
+  );
+  assert.deepEqual(new Uint8Array(await readFile(storedPath)), truncatedBytes);
 });

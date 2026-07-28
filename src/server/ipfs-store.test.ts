@@ -9,10 +9,17 @@ const ADD_URL =
 
 test("Kubo replication posts the supplied bytes and accepts only their raw CIDv1", async () => {
   let requestedUrl: string | undefined;
-  let requestedInit: RequestInit | undefined;
   const fetchImpl: typeof fetch = async (input, init) => {
     requestedUrl = input.toString();
-    requestedInit = init;
+    assert.equal(init?.method, "POST");
+    assert.ok(init?.body instanceof FormData);
+    assert.equal(new Headers(init.headers).has("content-type"), false);
+    assert.deepEqual(Array.from(init.body.keys()), ["file"]);
+    const file = init.body.get("file");
+    assert.ok(file instanceof File);
+    assert.equal(file.name, "artifact.json");
+    assert.equal(file.type, "application/octet-stream");
+    assert.deepEqual(new Uint8Array(await file.arrayBuffer()), BYTES);
     return new Response(JSON.stringify({ Name: "", Hash: EXPECTED_CID, Size: "7" }), {
       status: 200,
       headers: { "content-type": "application/json" },
@@ -22,9 +29,6 @@ test("Kubo replication posts the supplied bytes and accepts only their raw CIDv1
 
   assert.deepEqual(await target.putBytes(BYTES), { cid: EXPECTED_CID });
   assert.equal(requestedUrl, ADD_URL);
-  assert.equal(requestedInit?.method, "POST");
-  assert.strictEqual(requestedInit?.body, BYTES);
-  assert.deepEqual(new Uint8Array(requestedInit?.body as Uint8Array), BYTES);
 });
 
 test("Kubo replication rejects a CID that does not identify the supplied bytes", async () => {

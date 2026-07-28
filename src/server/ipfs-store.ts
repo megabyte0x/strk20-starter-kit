@@ -20,11 +20,18 @@ export class KuboReplicationTarget implements ReplicationTarget {
   }
 
   async putBytes(bytes: Uint8Array): Promise<{ cid: string }> {
+    const formData = new FormData();
+    formData.set(
+      "file",
+      new Blob([Uint8Array.from(bytes)], { type: "application/octet-stream" }),
+      "artifact.json",
+    );
+
     let response: Response;
     try {
       response = await this.fetchImpl(this.addUrl, {
         method: "POST",
-        body: bytes as unknown as BodyInit,
+        body: formData,
       });
     } catch (error) {
       throw new Error(`Kubo request failed: ${errorMessage(error)}`, { cause: error });
