@@ -43,6 +43,7 @@ A1priv/A1priv.ts
 
 /target
 .gstack/
+/.worktrees/
 
 # cairo build artifacts
 /cairo/target/
