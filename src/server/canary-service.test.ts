@@ -334,6 +334,155 @@ test("vote create, retry, direction change, and clear adjust aggregates exactly 
   assert.deepEqual([cleared.upvotes, cleared.downvotes, cleared.netVotes], [0, 0, 0]);
 });
 
+test("verified vote inserts and updates persist defensively copied public proofs from the configured chain", async () => {
+  let verifiedIntent: Parameters<WalletVoteVerifier["verify"]>[0] | undefined;
+  const { directory, organization, repository, service, post } = await publishedFixture({
+    walletVoteVerifier: {
+      async verify(input) {
+        verifiedIntent = input;
+        return { kind: "chain", valid: true };
+      },
+    },
+  });
+  const insertSignature = ["0x11", "0x12"];
+  const inputWithUntrustedChainId = {
+    postId: post.id,
+    walletAddress: "0x999",
+    direction: "up" as const,
+    intentId: "proof-insert",
+    signature: insertSignature,
+    chainId: "SN_MAIN",
+  };
+
+  const insertVote = service.vote(inputWithUntrustedChainId);
+  insertSignature[0] = "0xmutated-after-insert";
+  await insertVote;
+
+  let persisted = (await repository.read()).votes[0];
+  assert.equal(persisted.voterAddress, "0x999");
+  assert.equal(persisted.intentId, "proof-insert");
+  assert.deepEqual(persisted.signature, ["0x11", "0x12"]);
+  assert.equal(persisted.chainId, "SN_SEPOLIA");
+  assert.notEqual(persisted.walletId, "0x999");
+  assert.equal(
+    (verifiedIntent?.typedData.domain as { chainId?: unknown } | undefined)?.chainId,
+    "SN_SEPOLIA",
+  );
+
+  const updateSignature = ["0x21", "0x22"];
+  const updateVote = service.vote({
+    postId: post.id,
+    walletAddress: "0x999",
+    direction: "down",
+    intentId: "proof-update",
+    signature: updateSignature,
+  });
+  updateSignature[1] = "0xmutated-after-update";
+  await updateVote;
+
+  persisted = (await repository.read()).votes[0];
+  assert.equal(persisted.direction, "down");
+  assert.equal(persisted.voterAddress, "0x999");
+  assert.equal(persisted.intentId, "proof-update");
+  assert.deepEqual(persisted.signature, ["0x21", "0x22"]);
+  assert.equal(persisted.chainId, "SN_SEPOLIA");
+
+  await service.vote({
+    postId: post.id,
+    walletAddress: "0x999",
+    direction: "none",
+    intentId: "proof-clear",
+    signature: ["0x31", "0x32"],
+  });
+
+  const reopenedRepository = new FileRepository(path.join(directory, "canary.json"), organization);
+  const roundTripped = (await reopenedRepository.read()).votes[0];
+  assert.equal(roundTripped.direction, "none");
+  assert.equal(roundTripped.voterAddress, "0x999");
+  assert.equal(roundTripped.intentId, "proof-clear");
+  assert.deepEqual(roundTripped.signature, ["0x31", "0x32"]);
+  assert.equal(roundTripped.chainId, "SN_SEPOLIA");
+});
+
+test("an idempotent verified retry backfills and refreshes legacy vote proofs without changing aggregates", async () => {
+  const { repository, service, post } = await publishedFixture();
+  await service.vote({
+    postId: post.id,
+    walletAddress: "0x999",
+    direction: "up",
+    intentId: "legacy-proof",
+    signature: ["0x1", "0x2"],
+  });
+  const walletId = (await repository.read()).votes[0].walletId;
+  await repository.transaction((state) => {
+    const legacy = state.votes[0] as typeof state.votes[number] & {
+      voterAddress?: string;
+      intentId?: string;
+      signature?: string[];
+      chainId?: string;
+    };
+    legacy.voterAddress = "0xstale";
+    legacy.intentId = "stale-proof";
+    legacy.signature = ["0xdead", "0xbeef"];
+    delete legacy.chainId;
+  });
+
+  const backfilled = await service.vote({
+    postId: post.id,
+    walletAddress: "0x999",
+    direction: "up",
+    intentId: "legacy-proof",
+    signature: ["0x3", "0x4"],
+  });
+  assert.deepEqual([backfilled.upvotes, backfilled.downvotes, backfilled.netVotes], [1, 0, 1]);
+
+  let state = await repository.read();
+  assert.equal(state.votes.length, 1);
+  assert.equal(state.votes[0].walletId, walletId);
+  assert.equal(state.votes[0].voterAddress, "0x999");
+  assert.equal(state.votes[0].intentId, "legacy-proof");
+  assert.deepEqual(state.votes[0].signature, ["0x3", "0x4"]);
+  assert.equal(state.votes[0].chainId, "SN_SEPOLIA");
+
+  const refreshedSignature = ["0x5", "0x6"];
+  const refreshVote = service.vote({
+    postId: post.id,
+    walletAddress: "0x999",
+    direction: "up",
+    intentId: "legacy-proof",
+    signature: refreshedSignature,
+  });
+  refreshedSignature[0] = "0xmutated-after-retry";
+  const refreshed = await refreshVote;
+  assert.deepEqual([refreshed.upvotes, refreshed.downvotes, refreshed.netVotes], [1, 0, 1]);
+
+  state = await repository.read();
+  assert.equal(state.votes.length, 1);
+  assert.deepEqual(state.votes[0].signature, ["0x5", "0x6"]);
+});
+
+test("an invalid wallet verification persists no vote proof", async () => {
+  const { repository, service, post } = await publishedFixture({
+    walletVoteVerifier: {
+      async verify() {
+        return { kind: "chain", valid: false };
+      },
+    },
+  });
+
+  await assert.rejects(
+    service.vote({
+      postId: post.id,
+      walletAddress: "0x999",
+      direction: "up",
+      intentId: "invalid-proof",
+      signature: ["0x1", "0x2"],
+    }),
+    expectDomainCode("SIGNATURE_FAILURE"),
+  );
+  assert.equal((await repository.read()).votes.length, 0);
+});
+
 test("claim challenges reject modified bindings, expiry, cancellation, and replay", async () => {
   let now = new Date("2026-07-25T12:00:00.000Z");
   const { service, post, report } = await publishedFixture({ now: () => now });
@@ -410,7 +559,7 @@ test("claim challenges reject modified bindings, expiry, cancellation, and repla
 
 test("public DTOs redact voter, tip, payout, destination, and secret fields", async () => {
   const { service, repository, post, report } = await publishedFixture();
-  await service.vote({
+  const voteResponse = await service.vote({
     postId: post.id,
     walletAddress: "0x999",
     direction: "up",
@@ -469,8 +618,27 @@ test("public DTOs redact voter, tip, payout, destination, and secret fields", as
     transactionHash: "0x333",
   });
 
-  const publicJson = JSON.stringify(await service.listFeed());
-  for (const forbidden of ["walletId", "transactionHash", "claimToken", "rewardAddress", "0x777", "0x888", "0x999", '"amount"', "failed-tip", "unreconciled-tip"]) {
+  const publicJson = JSON.stringify({
+    feed: await service.listFeed(),
+    post: await service.getPublicPost(post.id),
+    vote: voteResponse,
+  });
+  for (const forbidden of [
+    "walletId",
+    '"voterAddress"',
+    '"intentId"',
+    '"signature"',
+    '"chainId"',
+    "transactionHash",
+    "claimToken",
+    "rewardAddress",
+    "0x777",
+    "0x888",
+    "0x999",
+    '"amount"',
+    "failed-tip",
+    "unreconciled-tip",
+  ]) {
     assert.equal(publicJson.includes(forbidden), false, forbidden);
   }
   const persisted = JSON.stringify(await repository.read());

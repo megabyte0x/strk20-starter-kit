@@ -127,6 +127,10 @@ export interface VoteRecord {
   intentHash: string;
   verificationKind: ConfirmationKind;
   updatedAt: string;
+  voterAddress?: string;
+  intentId?: string;
+  signature?: WalletSignature;
+  chainId?: string;
 }
 
 export interface TipRecord {

@@ -345,6 +345,7 @@ export class CanaryService {
     intentId: string;
     signature: WalletSignature;
   }) {
+    const signature = [...input.signature];
     const state = await this.options.repository.read();
     const post = state.posts.find((candidate) => candidate.id === input.postId);
     if (!post) throw notFound("Post");
@@ -356,6 +357,7 @@ export class CanaryService {
     });
     const verification = await this.options.walletVoteVerifier.verify({
       ...input,
+      signature: [...signature],
       typedData: typedData as unknown as Record<string, unknown>,
     });
     if (!verification.valid) {
@@ -363,6 +365,12 @@ export class CanaryService {
     }
     const intentHash = sha256Hex(typedData);
     const walletId = this.walletId(input.walletAddress);
+    const publicProof = {
+      voterAddress: input.walletAddress,
+      intentId: input.intentId,
+      signature,
+      chainId: this.options.chainId,
+    };
 
     return this.options.repository.transaction((draft) => {
       const currentPost = draft.posts.find((candidate) => candidate.id === input.postId);
@@ -371,6 +379,10 @@ export class CanaryService {
         (vote) => vote.postId === input.postId && vote.walletId === walletId,
       );
       if (existing) {
+        existing.voterAddress = publicProof.voterAddress;
+        existing.intentId = publicProof.intentId;
+        existing.signature = publicProof.signature;
+        existing.chainId = publicProof.chainId;
         if (existing.intentHash === intentHash) {
           return { ...this.toPublicPost(currentPost, draft), voteVerificationKind: verification.kind };
         }
@@ -385,6 +397,7 @@ export class CanaryService {
           intentHash,
           verificationKind: verification.kind,
           updatedAt: this.now().toISOString(),
+          ...publicProof,
         });
       }
       return { ...this.toPublicPost(currentPost, draft), voteVerificationKind: verification.kind };
