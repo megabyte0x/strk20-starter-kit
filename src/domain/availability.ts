@@ -5,6 +5,9 @@ import {
 } from "./canonical";
 import { verifyStarkSignature } from "./signatures";
 import type {
+  PublicEvidence,
+  PublicReportPackage,
+  PublicVoteRecord,
   ReleasedReportArtifact,
   SignalBatch,
   SignedSignalBatchArtifact,
@@ -24,16 +27,155 @@ export const CANARY_SIGNAL_BATCH_ATTESTATION_V1 = {
 
 const ARTIFACT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 const CANONICAL_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const WALLET_ADDRESS = /^0x[0-9a-f]+$/i;
+const CANONICAL_FELT = /^0x(?:0|[1-9a-f][0-9a-f]*)$/;
+const CANONICAL_HEX = /^0x[0-9a-f]+$/;
+const CANONICAL_SHA256 = /^0x[0-9a-f]{64}$/;
+const WALLET_ADDRESS = /^0x[0-9a-f]+$/;
 
-function validArtifactId(value: string): boolean {
-  return ARTIFACT_ID.test(value);
+const RELEASED_REPORT_FIELDS = [
+  "version",
+  "postId",
+  "reportId",
+  "organizationId",
+  "reportHash",
+  "authorPublicKey",
+  "releaseSignature",
+  "publishedAt",
+  "confirmationKind",
+  "publicPackage",
+] as const;
+const PUBLIC_PACKAGE_FIELDS = ["title", "summary", "body", "evidence"] as const;
+const EVIDENCE_FIELDS = ["label", "url", "content"] as const;
+const SIGNATURE_FIELDS = ["r", "s"] as const;
+const SIGNED_BATCH_FIELDS = ["version", "batch", "attestation"] as const;
+const BATCH_FIELDS = [
+  "sequence",
+  "previousBatchSha256",
+  "generatedAt",
+  "votes",
+  "tipAggregates",
+] as const;
+const VOTE_FIELDS = [
+  "postId",
+  "direction",
+  "intentId",
+  "walletAddress",
+  "signature",
+  "chainId",
+  "updatedAt",
+] as const;
+const TIP_AGGREGATE_FIELDS = [
+  "postId",
+  "tipBoost",
+  "walletTipPoints",
+  "tipsOpen",
+] as const;
+
+function exactObject(
+  value: unknown,
+  fields: readonly string[],
+): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const allowed = new Set(fields);
+  const keys = Reflect.ownKeys(value);
+  return (
+    keys.length === fields.length &&
+    keys.every((key) =>
+      typeof key === "string" &&
+      allowed.has(key) &&
+      Object.prototype.propertyIsEnumerable.call(value, key))
+  );
 }
 
-function validCanonicalTimestamp(value: string): boolean {
-  if (!CANONICAL_TIMESTAMP.test(value)) return false;
+function objectWithAllowedFields(
+  value: unknown,
+  allowedFields: readonly string[],
+  requiredFields: readonly string[],
+): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const allowed = new Set(allowedFields);
+  const keys = Reflect.ownKeys(value);
+  return (
+    requiredFields.every((field) => Object.hasOwn(value, field)) &&
+    keys.every((key) =>
+      typeof key === "string" &&
+      allowed.has(key) &&
+      Object.prototype.propertyIsEnumerable.call(value, key))
+  );
+}
+
+function boundedString(
+  value: unknown,
+  minimum: number,
+  maximum: number,
+): value is string {
+  return typeof value === "string" && value.length >= minimum && value.length <= maximum;
+}
+
+function validArtifactId(value: unknown): value is string {
+  return typeof value === "string" && ARTIFACT_ID.test(value);
+}
+
+function validCanonicalTimestamp(value: unknown): value is string {
+  if (typeof value !== "string" || !CANONICAL_TIMESTAMP.test(value)) return false;
   const timestamp = Date.parse(value);
   return Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value;
+}
+
+function canonicalFelt(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 66 && CANONICAL_FELT.test(value);
+}
+
+function canonicalHex(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 132 && CANONICAL_HEX.test(value);
+}
+
+function starkSignature(value: unknown): value is StarkSignature {
+  return (
+    exactObject(value, SIGNATURE_FIELDS) &&
+    canonicalFelt(value.r) &&
+    canonicalFelt(value.s)
+  );
+}
+
+function publicEvidence(value: unknown): value is PublicEvidence {
+  if (!objectWithAllowedFields(value, EVIDENCE_FIELDS, ["label"])) return false;
+  const hasUrl = Object.hasOwn(value, "url");
+  const hasContent = Object.hasOwn(value, "content");
+  return (
+    boundedString(value.label, 1, 180) &&
+    (!hasUrl || boundedString(value.url, 1, 2_048)) &&
+    (!hasContent || boundedString(value.content, 1, 100_000)) &&
+    (hasUrl || hasContent)
+  );
+}
+
+function publicReportPackage(value: unknown): value is PublicReportPackage {
+  return (
+    exactObject(value, PUBLIC_PACKAGE_FIELDS) &&
+    boundedString(value.title, 1, 180) &&
+    boundedString(value.summary, 1, 2_000) &&
+    boundedString(value.body, 1, 250_000) &&
+    Array.isArray(value.evidence) &&
+    value.evidence.length <= 50 &&
+    value.evidence.every(publicEvidence)
+  );
+}
+
+function releasedReportArtifact(value: unknown): value is ReleasedReportArtifact {
+  return (
+    exactObject(value, RELEASED_REPORT_FIELDS) &&
+    value.version === "canary-released-report-v1" &&
+    validArtifactId(value.postId) &&
+    validArtifactId(value.reportId) &&
+    validArtifactId(value.organizationId) &&
+    canonicalFelt(value.reportHash) &&
+    canonicalHex(value.authorPublicKey) &&
+    starkSignature(value.releaseSignature) &&
+    validCanonicalTimestamp(value.publishedAt) &&
+    (value.confirmationKind === "chain" || value.confirmationKind === "demo") &&
+    publicReportPackage(value.publicPackage)
+  );
 }
 
 function normalizedWalletIdentity(walletAddress: string): string | null {
@@ -43,6 +185,69 @@ function normalizedWalletIdentity(walletAddress: string): string | null {
   } catch {
     return null;
   }
+}
+
+function walletSignature(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length >= 2 &&
+    value.length <= 64 &&
+    value.every(canonicalFelt)
+  );
+}
+
+function publicVoteRecord(value: unknown): value is PublicVoteRecord {
+  return (
+    exactObject(value, VOTE_FIELDS) &&
+    validArtifactId(value.postId) &&
+    (value.direction === "up" || value.direction === "down") &&
+    validArtifactId(value.intentId) &&
+    typeof value.walletAddress === "string" &&
+    WALLET_ADDRESS.test(value.walletAddress) &&
+    walletSignature(value.signature) &&
+    validArtifactId(value.chainId) &&
+    validCanonicalTimestamp(value.updatedAt)
+  );
+}
+
+function tipAggregate(value: unknown): value is SignalBatch["tipAggregates"][number] {
+  return (
+    exactObject(value, TIP_AGGREGATE_FIELDS) &&
+    validArtifactId(value.postId) &&
+    typeof value.tipBoost === "number" &&
+    Number.isFinite(value.tipBoost) &&
+    value.tipBoost >= 0 &&
+    Array.isArray(value.walletTipPoints) &&
+    value.walletTipPoints.every((point) =>
+      typeof point === "number" && Number.isInteger(point) && point >= 0 && point <= 5) &&
+    typeof value.tipsOpen === "boolean"
+  );
+}
+
+function signalBatch(value: unknown): value is SignalBatch {
+  return (
+    exactObject(value, BATCH_FIELDS) &&
+    typeof value.sequence === "number" &&
+    Number.isSafeInteger(value.sequence) &&
+    value.sequence >= 0 &&
+    (value.previousBatchSha256 === null ||
+      (typeof value.previousBatchSha256 === "string" &&
+        CANONICAL_SHA256.test(value.previousBatchSha256))) &&
+    validCanonicalTimestamp(value.generatedAt) &&
+    Array.isArray(value.votes) &&
+    value.votes.every(publicVoteRecord) &&
+    Array.isArray(value.tipAggregates) &&
+    value.tipAggregates.every(tipAggregate)
+  );
+}
+
+function signedSignalBatchArtifact(value: unknown): value is SignedSignalBatchArtifact {
+  return (
+    exactObject(value, SIGNED_BATCH_FIELDS) &&
+    value.version === "canary-signed-signal-batch-v1" &&
+    signalBatch(value.batch) &&
+    starkSignature(value.attestation)
+  );
 }
 
 export function buildReleasedReportArtifact(
@@ -63,29 +268,18 @@ export function buildReleasedReportArtifact(
 }
 
 export function validateReleasedReportArtifact(
-  artifact: ReleasedReportArtifact,
+  artifact: unknown,
   signatureVerifier: SignatureVerifier = verifyStarkSignature,
 ): boolean {
-  if (
-    artifact.version !== "canary-released-report-v1" ||
-    !validArtifactId(artifact.postId) ||
-    !validArtifactId(artifact.reportId) ||
-    !validArtifactId(artifact.organizationId) ||
-    !validCanonicalTimestamp(artifact.publishedAt) ||
-    (artifact.confirmationKind !== "chain" && artifact.confirmationKind !== "demo")
-  ) {
-    return false;
-  }
-
-  const messageHash = starkMessageHash(
-    publishAuthorizationPayload({
-      reportId: artifact.reportId,
-      reportHash: artifact.reportHash,
-      publicPackageHash: sha256Hex(artifact.publicPackage),
-    }),
-  );
-
   try {
+    if (!releasedReportArtifact(artifact)) return false;
+    const messageHash = starkMessageHash(
+      publishAuthorizationPayload({
+        reportId: artifact.reportId,
+        reportHash: artifact.reportHash,
+        publicPackageHash: sha256Hex(artifact.publicPackage),
+      }),
+    );
     return signatureVerifier(
       artifact.authorPublicKey,
       messageHash,
@@ -145,11 +339,12 @@ export function verifySignedBatchChain(
   signatureVerifier: SignatureVerifier = verifyStarkSignature,
 ): boolean {
   try {
+    if (!Array.isArray(artifacts)) return false;
     for (let index = 0; index < artifacts.length; index += 1) {
       const artifact = artifacts[index];
+      if (!signedSignalBatchArtifact(artifact)) return false;
       const expectedPrevious = index === 0 ? null : sha256Hex(artifacts[index - 1]);
       if (
-        artifact.version !== "canary-signed-signal-batch-v1" ||
         artifact.batch.sequence !== index ||
         artifact.batch.previousBatchSha256 !== expectedPrevious ||
         !hasUniqueSnapshotState(artifact.batch) ||

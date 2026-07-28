@@ -65,6 +65,32 @@ function makeReleasedArtifact(
   });
 }
 
+function signedReleasedArtifactValue(
+  overrides: Record<string, unknown> = {},
+): ReleasedReportArtifact {
+  const value: Record<string, unknown> = {
+    version: "canary-released-report-v1",
+    postId: "post-1",
+    reportId: "report-1",
+    organizationId: "org-1",
+    reportHash: "0xabc123",
+    authorPublicKey: AUTHOR_PUBLIC_KEY,
+    publishedAt: "2026-07-28T13:00:00.000Z",
+    confirmationKind: "chain",
+    publicPackage,
+    ...overrides,
+  };
+  const releaseMessage = starkMessageHash({
+    action: "canary-public-release",
+    version: 1,
+    reportId: value.reportId,
+    reportHash: value.reportHash,
+    publicPackageHash: sha256Hex(value.publicPackage),
+  });
+  value.releaseSignature = starkSignature(releaseMessage, AUTHOR_SECRET);
+  return value as unknown as ReleasedReportArtifact;
+}
+
 function vote(overrides: Partial<PublicVoteRecord> = {}): PublicVoteRecord {
   return {
     postId: "post-1",
@@ -88,6 +114,40 @@ function signedBatch(batch: SignalBatch): SignedSignalBatchArtifact {
     version: "canary-signed-signal-batch-v1",
     batch,
     attestation: starkSignature(messageHash, OPERATOR_SECRET),
+  };
+}
+
+function signedBatchValue(
+  batchValue: unknown,
+  artifactExtras: Record<string, unknown> = {},
+  attestationExtras: Record<string, unknown> = {},
+): SignedSignalBatchArtifact {
+  const messageHash = starkMessageHash({
+    action: "canary-signal-batch-attestation",
+    version: 1,
+    batchSha256: sha256Hex(batchValue),
+  });
+  return {
+    version: "canary-signed-signal-batch-v1",
+    batch: batchValue,
+    attestation: {
+      ...starkSignature(messageHash, OPERATOR_SECRET),
+      ...attestationExtras,
+    },
+    ...artifactExtras,
+  } as unknown as SignedSignalBatchArtifact;
+}
+
+function rawBatch(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    sequence: 0,
+    previousBatchSha256: null,
+    generatedAt: "2026-07-28T13:00:00.000Z",
+    votes: [vote()],
+    tipAggregates: [
+      { postId: "post-1", tipBoost: 1.5, walletTipPoints: [1, 2], tipsOpen: true },
+    ],
+    ...overrides,
   };
 }
 
@@ -174,6 +234,73 @@ test("rejects an invalid author release signature", () => {
   const changedSignature = makeReleasedArtifact();
   changedSignature.releaseSignature = { r: "0x1", s: "0x1" };
   assert.equal(validateReleasedReportArtifact(changedSignature, verifyStarkSignature), false);
+});
+
+test("rejects genuinely signed released artifacts with noncanonical runtime schemas", () => {
+  const validSignatureWithExtraField = signedReleasedArtifactValue();
+  validSignatureWithExtraField.releaseSignature = {
+    ...validSignatureWithExtraField.releaseSignature,
+    recovery: "0x0",
+  } as StarkSignature;
+  const validSignatureWithUppercaseFelt = signedReleasedArtifactValue();
+  validSignatureWithUppercaseFelt.releaseSignature = {
+    ...validSignatureWithUppercaseFelt.releaseSignature,
+    r: validSignatureWithUppercaseFelt.releaseSignature.r.toUpperCase(),
+  };
+  const candidates: Array<[string, ReleasedReportArtifact]> = [
+    ["null public package", signedReleasedArtifactValue({ publicPackage: null })],
+    [
+      "incorrect package field type",
+      signedReleasedArtifactValue({ publicPackage: { ...publicPackage, title: 7 } }),
+    ],
+    [
+      "extra package field",
+      signedReleasedArtifactValue({ publicPackage: { ...publicPackage, internal: true } }),
+    ],
+    [
+      "extra evidence field",
+      signedReleasedArtifactValue({
+        publicPackage: {
+          ...publicPackage,
+          evidence: [{ label: "Public record", url: "https://example.com", secret: true }],
+        },
+      }),
+    ],
+    [
+      "invalid evidence field type",
+      signedReleasedArtifactValue({
+        publicPackage: {
+          ...publicPackage,
+          evidence: [{ label: "Public record", url: 7 }],
+        },
+      }),
+    ],
+    [
+      "evidence without public content",
+      signedReleasedArtifactValue({
+        publicPackage: { ...publicPackage, evidence: [{ label: "Public record" }] },
+      }),
+    ],
+    ["non-string report hash", signedReleasedArtifactValue({ reportHash: 7 })],
+    ["noncanonical report hash", signedReleasedArtifactValue({ reportHash: "0xABC123" })],
+    ["extra artifact field", signedReleasedArtifactValue({ transactionHash: "0x123" })],
+    ["extra signature field", validSignatureWithExtraField],
+    ["noncanonical signature felt", validSignatureWithUppercaseFelt],
+  ];
+
+  assert.deepEqual(
+    candidates.map(([, candidate]) =>
+      validateReleasedReportArtifact(candidate, verifyStarkSignature)),
+    candidates.map(() => false),
+    candidates.map(([name]) => name).join(", "),
+  );
+});
+
+test("fails closed for a non-object released artifact", () => {
+  assert.equal(
+    validateReleasedReportArtifact(null as unknown as ReleasedReportArtifact, verifyStarkSignature),
+    false,
+  );
 });
 
 test("post ID and publication time change the artifact digest but remain outside release authorization", () => {
@@ -314,5 +441,52 @@ test("rejects duplicate per-post tip aggregates", () => {
   assert.equal(
     verifySignedBatchChain([duplicateTips], OPERATOR_PUBLIC_KEY, verifyStarkSignature),
     false,
+  );
+});
+
+test("rejects genuinely attested batches with noncanonical runtime schemas", () => {
+  const validVote = vote();
+  const validTip = {
+    postId: "post-1",
+    tipBoost: 1.5,
+    walletTipPoints: [1, 2],
+    tipsOpen: true,
+  };
+  const uppercaseAttestation = signedBatchValue(rawBatch());
+  uppercaseAttestation.attestation = {
+    ...uppercaseAttestation.attestation,
+    r: uppercaseAttestation.attestation.r.toUpperCase(),
+  };
+  const candidates: Array<[string, SignedSignalBatchArtifact]> = [
+    ["extra artifact field", signedBatchValue(rawBatch(), { cid: "bafy-invalid" })],
+    ["extra batch field", signedBatchValue(rawBatch({ delta: true }))],
+    ["invalid generated timestamp", signedBatchValue(rawBatch({ generatedAt: "today" }))],
+    ["invalid vote direction", signedBatchValue(rawBatch({ votes: [{ ...validVote, direction: "sideways" }] }))],
+    ["invalid vote post ID", signedBatchValue(rawBatch({ votes: [{ ...validVote, postId: "" }] }))],
+    ["invalid vote intent ID", signedBatchValue(rawBatch({ votes: [{ ...validVote, intentId: "" }] }))],
+    ["noncanonical vote wallet", signedBatchValue(rawBatch({ votes: [{ ...validVote, walletAddress: "0XABC" }] }))],
+    ["invalid vote signature", signedBatchValue(rawBatch({ votes: [{ ...validVote, signature: [] }] }))],
+    ["noncanonical vote signature felt", signedBatchValue(rawBatch({ votes: [{ ...validVote, signature: ["0x01", "0x2"] }] }))],
+    ["invalid vote chain", signedBatchValue(rawBatch({ votes: [{ ...validVote, chainId: "" }] }))],
+    ["invalid vote timestamp", signedBatchValue(rawBatch({ votes: [{ ...validVote, updatedAt: "today" }] }))],
+    ["extra vote field", signedBatchValue(rawBatch({ votes: [{ ...validVote, private: true }] }))],
+    ["invalid tip post ID", signedBatchValue(rawBatch({ tipAggregates: [{ ...validTip, postId: "" }] }))],
+    ["negative tip boost", signedBatchValue(rawBatch({ tipAggregates: [{ ...validTip, tipBoost: -1 }] }))],
+    ["non-finite tip boost", signedBatchValue(rawBatch({ tipAggregates: [{ ...validTip, tipBoost: Number.POSITIVE_INFINITY }] }))],
+    ["negative wallet points", signedBatchValue(rawBatch({ tipAggregates: [{ ...validTip, walletTipPoints: [-1] }] }))],
+    ["excess wallet points", signedBatchValue(rawBatch({ tipAggregates: [{ ...validTip, walletTipPoints: [6] }] }))],
+    ["fractional wallet points", signedBatchValue(rawBatch({ tipAggregates: [{ ...validTip, walletTipPoints: [1.5] }] }))],
+    ["invalid wallet-points collection", signedBatchValue(rawBatch({ tipAggregates: [{ ...validTip, walletTipPoints: "1" }] }))],
+    ["invalid tips-open state", signedBatchValue(rawBatch({ tipAggregates: [{ ...validTip, tipsOpen: "yes" }] }))],
+    ["extra tip field", signedBatchValue(rawBatch({ tipAggregates: [{ ...validTip, amount: "100" }] }))],
+    ["extra attestation field", signedBatchValue(rawBatch(), {}, { recovery: "0x0" })],
+    ["noncanonical attestation felt", uppercaseAttestation],
+  ];
+
+  assert.deepEqual(
+    candidates.map(([, candidate]) =>
+      verifySignedBatchChain([candidate], OPERATOR_PUBLIC_KEY, verifyStarkSignature)),
+    candidates.map(() => false),
+    candidates.map(([name]) => name).join(", "),
   );
 });
