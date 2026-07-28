@@ -1,6 +1,11 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { canonicalJson, sha256Hex } from "@/domain/canonical";
+import {
+  canonicalBytes,
+  canonicalJson,
+  sha256Hex,
+  sha256HexBytes,
+} from "@/domain/canonical";
 import type { CiphertextEnvelope } from "@/domain/types";
 import type { ContentStore } from "./ports";
 
@@ -8,20 +13,28 @@ export class LocalContentAddressedStore implements ContentStore {
   constructor(private readonly rootDirectory: string) {}
 
   async putEncryptedEnvelope(envelope: CiphertextEnvelope): Promise<{ cid: string }> {
-    return this.put("encrypted", envelope);
+    return this.putBytes(
+      "encrypted",
+      sha256Hex(envelope),
+      new TextEncoder().encode(`${canonicalJson(envelope)}\n`),
+    );
   }
 
   async putPublicPackage(value: unknown): Promise<{ cid: string }> {
-    return this.put("public", value);
+    const bytes = canonicalBytes(value);
+    return this.putBytes("public", sha256HexBytes(bytes), bytes);
   }
 
-  private async put(namespace: "encrypted" | "public", value: unknown) {
-    const digest = sha256Hex(value).slice(2);
-    const cid = `sha256-${digest}`;
+  private async putBytes(
+    namespace: "encrypted" | "public",
+    digest: string,
+    bytes: Uint8Array,
+  ) {
+    const digestWithoutPrefix = digest.slice(2);
+    const cid = `sha256-${digestWithoutPrefix}`;
     const directory = path.join(this.rootDirectory, namespace);
     await mkdir(directory, { recursive: true });
-    await writeFile(path.join(directory, `${cid}.json`), `${canonicalJson(value)}\n`, {
-      encoding: "utf8",
+    await writeFile(path.join(directory, `${cid}.json`), bytes, {
       mode: 0o600,
       flag: "wx",
     }).catch((error: NodeJS.ErrnoException) => {

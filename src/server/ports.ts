@@ -12,6 +12,10 @@ export interface ContentStore {
   putPublicPackage(value: unknown): Promise<{ cid: string }>;
 }
 
+export interface ReplicationTarget {
+  putBytes(bytes: Uint8Array): Promise<{ cid: string }>;
+}
+
 export interface CommitmentVerification {
   kind: ConfirmationKind;
   status: "confirmed" | "demo_confirmed" | "failed";
