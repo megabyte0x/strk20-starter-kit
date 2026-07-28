@@ -162,7 +162,9 @@ function publicReportPackage(value: unknown): value is PublicReportPackage {
   );
 }
 
-function releasedReportArtifact(value: unknown): value is ReleasedReportArtifact {
+export function isReleasedReportArtifactStructure(
+  value: unknown,
+): value is ReleasedReportArtifact {
   return (
     exactObject(value, RELEASED_REPORT_FIELDS) &&
     value.version === "canary-released-report-v1" &&
@@ -241,7 +243,9 @@ function signalBatch(value: unknown): value is SignalBatch {
   );
 }
 
-function signedSignalBatchArtifact(value: unknown): value is SignedSignalBatchArtifact {
+export function isSignedSignalBatchArtifactStructure(
+  value: unknown,
+): value is SignedSignalBatchArtifact {
   return (
     exactObject(value, SIGNED_BATCH_FIELDS) &&
     value.version === "canary-signed-signal-batch-v1" &&
@@ -272,7 +276,7 @@ export function validateReleasedReportArtifact(
   signatureVerifier: SignatureVerifier = verifyStarkSignature,
 ): boolean {
   try {
-    if (!releasedReportArtifact(artifact)) return false;
+    if (!isReleasedReportArtifactStructure(artifact)) return false;
     const messageHash = starkMessageHash(
       publishAuthorizationPayload({
         reportId: artifact.reportId,
@@ -342,7 +346,7 @@ export function verifySignedBatchChain(
     if (!Array.isArray(artifacts)) return false;
     for (let index = 0; index < artifacts.length; index += 1) {
       const artifact = artifacts[index];
-      if (!signedSignalBatchArtifact(artifact)) return false;
+      if (!isSignedSignalBatchArtifactStructure(artifact)) return false;
       const expectedPrevious = index === 0 ? null : sha256Hex(artifacts[index - 1]);
       if (
         artifact.batch.sequence !== index ||

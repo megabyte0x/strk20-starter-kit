@@ -2,6 +2,8 @@ import type { CommitmentCoordinates } from "@/contracts/canaryCommitment";
 import type {
   CiphertextEnvelope,
   ConfirmationKind,
+  ReleasedReportArtifact,
+  SignedSignalBatchArtifact,
   TransferStatus,
   VoteDirection,
   WalletSignature,
@@ -10,6 +12,9 @@ import type {
 export interface ContentStore {
   putEncryptedEnvelope(envelope: CiphertextEnvelope): Promise<{ cid: string }>;
   putPublicPackage(value: unknown): Promise<{ cid: string }>;
+  putPublicArtifact(
+    artifact: ReleasedReportArtifact | SignedSignalBatchArtifact,
+  ): Promise<{ cid: string }>;
 }
 
 export interface ReplicationTarget {

@@ -6,7 +6,15 @@ import {
   sha256Hex,
   sha256HexBytes,
 } from "@/domain/canonical";
-import type { CiphertextEnvelope } from "@/domain/types";
+import {
+  isReleasedReportArtifactStructure,
+  isSignedSignalBatchArtifactStructure,
+} from "@/domain/availability";
+import type {
+  CiphertextEnvelope,
+  ReleasedReportArtifact,
+  SignedSignalBatchArtifact,
+} from "@/domain/types";
 import type { ContentStore } from "./ports";
 
 export class LocalContentAddressedStore implements ContentStore {
@@ -22,6 +30,19 @@ export class LocalContentAddressedStore implements ContentStore {
 
   async putPublicPackage(value: unknown): Promise<{ cid: string }> {
     const bytes = canonicalBytes(value);
+    return this.putBytes("public", sha256HexBytes(bytes), bytes);
+  }
+
+  async putPublicArtifact(
+    artifact: ReleasedReportArtifact | SignedSignalBatchArtifact,
+  ): Promise<{ cid: string }> {
+    if (
+      !isReleasedReportArtifactStructure(artifact) &&
+      !isSignedSignalBatchArtifactStructure(artifact)
+    ) {
+      throw new TypeError("Invalid public availability artifact");
+    }
+    const bytes = canonicalBytes(artifact);
     return this.putBytes("public", sha256HexBytes(bytes), bytes);
   }
 
