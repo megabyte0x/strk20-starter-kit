@@ -70,6 +70,12 @@ the release and rebuild its feed entry without calling a Canary endpoint. The
 transaction hash is obtained from the matching chain event and is deliberately
 absent from the artifact, avoiding a circular digest.
 
+That unchanged signature does not bind `postId` or `publishedAt`. Replay
+protection therefore belongs to the publication helper: each `report_id_hash`
+may be consumed exactly once, and the one accepted event anchors the complete
+artifact containing the chosen values. A hash collision is treated as an
+already-published report rather than resolved off-chain.
+
 The client chooses `postId` and `publishedAt`, builds the artifact, and computes
 its digest before requesting the wallet anchor. The server reconstructs and
 validates the artifact from the publish request, including its IDs, timestamp,
@@ -99,11 +105,13 @@ A new versioned helper alongside the commitment helper has two write operations:
   The caller never supplies the previous digest.
 
 SHA-256 digests use a `(u128 high, u128 low)` pair because a digest exceeds
-felt252. The helper constructor stores the pool address, operator account
-address, and operator attestation public key. Public views expose the current
-sequence/digest and attestation key, so RPC plus the helper address is the
-complete verification interface. Attestation verification never depends on
-`/api/organizations` or another Canary endpoint.
+felt252. Helper storage holds the constructor-supplied pool address, operator
+account address and operator attestation public key, plus a used-report set keyed
+by `report_id_hash`. `publish_report` rejects a used hash, marks a new hash used,
+and emits exactly one event atomically. Public views expose publication status,
+the current sequence/digest, and the attestation key, so RPC plus the helper
+address is the complete verification interface. Attestation verification never
+depends on `/api/organizations` or another Canary endpoint.
 
 ### 3. Signed full-snapshot signal batches
 
@@ -134,6 +142,9 @@ Each batch is a full snapshot, not a delta: it includes all then-provable vote
 records and one attested tip/routing row for every canonical post at assembly
 time. An anchored report newer than the latest snapshot deterministically starts
 with no votes, zero tip points/boost, and `tipsOpen: true` until the next batch.
+Each vote carries the verified vote's `chainId` so an independent reader can
+reconstruct the exact typed-data message; newly verified votes always persist
+that value before becoming batch-eligible.
 Payer identities and exact tip amounts remain private. Tip aggregates, including
 `tipsOpen`, are Canary-operator-attested; they are not organization-signed and
 are not presented as cryptographic payment proofs.
@@ -171,6 +182,12 @@ digest, report ID hash, and author-key hash. A transaction-hash string alone is
 not evidence. Pending or failed anchors may be retained for retry, but are
 excluded from canonical feed and post reads.
 
+An exact retry using the same artifact and already-accepted transaction is
+idempotent. Any different artifact or transaction for an already published
+`report_id_hash` is rejected as `DUPLICATE_REPORT_PUBLICATION`. Rebuild likewise
+fails deterministically if its event input contains more than one publication
+for a report hash; it never chooses a first or last event.
+
 Demo mode may continue to show explicitly local, non-verifiable reports and live
 signals. It never labels them chain-anchored and is outside the rebuild parity
 claim.
@@ -196,7 +213,8 @@ IPFS gateway. It:
 1. scans `ReportPublished` and `BatchAnchored` events from the configured helper;
 2. derives raw CIDs, fetches canonical bytes, and checks each full artifact hash;
 3. checks raw report ID and author-key values against the report event hashes,
-   then verifies each existing author release signature;
+   rejects duplicate `report_id_hash` values, then verifies each existing author
+   release signature;
 4. reads the operator attestation public key from the helper, verifies the latest
    fully valid signed-batch chain (sequence, stored previous digest, artifact
    continuity, event digest, and attestation), and verifies every vote signature;
@@ -221,8 +239,12 @@ for a later batch attempt.
 - CID derivation matches SHA-256 over canonical artifact bytes with no newline.
 - Released artifacts are self-contained; event hashes bind their report ID and
   author public key; transaction hashes remain event metadata only.
+- Publication tests assert the exact `CANARY_PUBLISH:V1` domain and reject both
+  the underscore variant and a second use of the same `report_id_hash`.
 - Signed batch attestations use the domain-separated unsigned batch digest, and
   chain continuity links full signed artifact digests.
+- Vote tests persist and round-trip `chainId` from verified write through signed
+  batch and rebuild signature verification.
 - Cairo tests cover the exact three-argument `anchor_batch`, caller/sequence
   checks, stored previous digest emission, state advance, and key views using
   Scarb 2.18.0 via `cd cairo && asdf exec scarb test` in this checkout.
