@@ -57,6 +57,8 @@ export interface PublicVoteRecord {
 
 export interface SignalBatch {
   sequence: number;
+  /** Exclusive zero-based ReportPublished sequence frontier. */
+  reportCount: number;
   previousBatchSha256: string | null;
   generatedAt: string;
   votes: PublicVoteRecord[];
@@ -118,6 +120,7 @@ export interface PostRecord {
   releaseArtifactSha256?: string;
   releaseArtifactReplication?: "local" | "replicated" | "failed";
   anchorTransactionHash?: string;
+  anchorReportSequence?: number;
   publicationStatus?: "pending" | "anchored" | "failed" | "demo";
   publicationFailureKind?: "retryable" | "terminal";
 }

@@ -94,7 +94,7 @@ async function fixture(options: {
     },
     publicationAnchorVerifier: options.publicationAnchorVerifier ?? {
       async verifyReportPublished() {
-        return { status: "accepted" };
+        return { status: "accepted", reportSequence: 0 };
       },
     },
     finalizedSignalReader: options.finalizedSignalReader ?? {
@@ -200,7 +200,7 @@ test("an exact publication retry upgrades failed replication without changing th
     publicationAnchorVerifier: {
       async verifyReportPublished() {
         verifierCalls += 1;
-        return { status: "accepted" };
+        return { status: "accepted", reportSequence: 0 };
       },
     },
   });
@@ -316,7 +316,10 @@ test("a pending publication candidate preserves client values, excludes the feed
     publicationAnchorVerifier: {
       async verifyReportPublished(input) {
         verified.push(input);
-        return { status: outcomes.shift() ?? "accepted" };
+        const status = outcomes.shift() ?? "accepted";
+        return status === "accepted"
+          ? { status, reportSequence: 0 }
+          : { status };
       },
     },
   });
@@ -391,7 +394,7 @@ test("publication rejects an inexact complete-artifact digest before storage or 
     publicationAnchorVerifier: {
       async verifyReportPublished() {
         verifierCalls += 1;
-        return { status: "accepted" };
+        return { status: "accepted", reportSequence: 0 };
       },
     },
   });
@@ -413,7 +416,7 @@ test("a failed publication may resubmit only the same artifact with a different 
         transactions.push(input.transactionHash);
         return input.transactionHash === "0xf1"
           ? { status: "failed", reason: "TRANSACTION_REVERTED" }
-          : { status: "accepted" };
+          : { status: "accepted", reportSequence: 0 };
       },
     },
   });
@@ -459,7 +462,7 @@ test("accepted noncanonical publication failures are terminal while reverted fai
             reason: "REPORT_PUBLISHED_EVENT_MISMATCH",
           } as const;
         }
-        return { status: "accepted" } as const;
+        return { status: "accepted", reportSequence: 0 } as const;
       },
     },
   });
@@ -509,7 +512,7 @@ test("concurrent exact retries never downgrade an anchored publication to pendin
           await firstGate;
           return { status: "pending" };
         }
-        return { status: "accepted" };
+        return { status: "accepted", reportSequence: 0 };
       },
     },
   });
@@ -680,7 +683,7 @@ test("publication timestamps cannot predate the report or exceed five minutes of
       async putPublicArtifact() { stores += 1; return { cid: "unused" }; },
     },
     publicationAnchorVerifier: {
-      async verifyReportPublished() { receipts += 1; return { status: "accepted" }; },
+      async verifyReportPublished() { receipts += 1; return { status: "accepted", reportSequence: 0 }; },
     },
   });
   for (const publishedAt of [
@@ -735,6 +738,7 @@ test("real feed ignores live repository signals until the latest finalized snaps
     version: "canary-signed-signal-batch-v1",
     batch: {
       sequence: 0,
+      reportCount: 1,
       previousBatchSha256: null,
       generatedAt: "2026-07-29T00:02:00.000Z",
       votes: [
@@ -753,7 +757,7 @@ test("real feed ignores live repository signals until the latest finalized snaps
 
   latest = {
     ...latest,
-    batch: { ...latest.batch, votes: [], tipAggregates: [] },
+    batch: { ...latest.batch, reportCount: 0, votes: [], tipAggregates: [] },
   };
   [post] = await context.service.listFeed();
   assert.deepEqual(
@@ -795,6 +799,7 @@ test("real publication retries and vote responses remain on the latest finalized
     version: "canary-signed-signal-batch-v1",
     batch: {
       sequence: 0,
+      reportCount: 1,
       previousBatchSha256: null,
       generatedAt: DEFAULT_NOW,
       votes: [{
@@ -806,7 +811,12 @@ test("real publication retries and vote responses remain on the latest finalized
         chainId: "SN_SEPOLIA",
         updatedAt: DEFAULT_NOW,
       }],
-      tipAggregates: [],
+      tipAggregates: [{
+        postId: context.post.id,
+        tipBoost: 0,
+        walletTipPoints: [],
+        tipsOpen: true,
+      }],
     },
     attestation: validSignature,
   };
@@ -841,7 +851,7 @@ test("demo feed exposes local artifact provenance without a chain transaction", 
     publicationAnchorVerifier: {
       async verifyReportPublished() {
         verifierCalls += 1;
-        return { status: "accepted" };
+        return { status: "accepted", reportSequence: 0 };
       },
     },
   });
@@ -886,6 +896,7 @@ test("reader feed supports deterministic New ordering and a direct redacted post
       releaseArtifactCid: "bafkrei-newer",
       releaseArtifactReplication: "local",
       anchorTransactionHash: "0x223",
+      anchorReportSequence: 1,
       publishedAt: new Date(Date.parse(post.publishedAt) + 60_000).toISOString(),
       confirmationKind: "chain",
       payoutState: "open",

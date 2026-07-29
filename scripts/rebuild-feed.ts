@@ -229,7 +229,7 @@ export async function collectRebuildChainData(
   );
   const reportEvents = reportValues.map((event) => {
     if (
-      event.keys.length !== 2 ||
+      event.keys.length !== 3 ||
       event.data.length !== 3 ||
       event.transactionHash === undefined ||
       event.keys[0] !== REPORT_PUBLISHED_SELECTOR
@@ -240,7 +240,8 @@ export async function collectRebuildChainData(
       emitter: event.fromAddress,
       blockNumber: event.blockNumber,
       transactionHash: event.transactionHash,
-      reportIdHash: event.keys[1],
+      reportSequence: event.keys[1],
+      reportIdHash: event.keys[2],
       artifactSha256High: event.data[0],
       artifactSha256Low: event.data[1],
       authorPublicKeyHash: event.data[2],
@@ -249,7 +250,7 @@ export async function collectRebuildChainData(
   const batchEvents = batchValues.map((event) => {
     if (
       event.keys.length !== 2 ||
-      event.data.length !== 4 ||
+      event.data.length !== 5 ||
       event.keys[0] !== BATCH_ANCHORED_SELECTOR
     ) {
       throw new Error("MALFORMED_BATCH_ANCHORED_EVENT");
@@ -258,10 +259,11 @@ export async function collectRebuildChainData(
       emitter: event.fromAddress,
       blockNumber: event.blockNumber,
       sequence: event.keys[1],
-      artifactSha256High: event.data[0],
-      artifactSha256Low: event.data[1],
-      previousBatchSha256High: event.data[2],
-      previousBatchSha256Low: event.data[3],
+      reportCount: event.data[0],
+      artifactSha256High: event.data[1],
+      artifactSha256Low: event.data[2],
+      previousBatchSha256High: event.data[3],
+      previousBatchSha256Low: event.data[4],
     };
   });
   return { operatorAttestationPublicKey, reportEvents, batchEvents };

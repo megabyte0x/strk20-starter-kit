@@ -16,7 +16,7 @@ const SELECTOR = "0x1475bbca4648670d178ca8e161ea88103779fd69eb2186d2b8f4fd8712f1
 function event(overrides: Record<string, unknown> = {}) {
   return {
     from_address: "0x0444",
-    keys: [SELECTOR, INPUT.reportIdHash],
+    keys: [SELECTOR, "0x0", INPUT.reportIdHash],
     data: [`0x${"11".repeat(16)}`, `0x${"22".repeat(16)}`, INPUT.authorPublicKeyHash],
     ...overrides,
   };
@@ -39,13 +39,14 @@ async function verify(receipt: unknown, input = INPUT) {
 }
 
 test("an accepted publication requires exactly one normalized matching ReportPublished event", async () => {
-  assert.deepEqual(await verify(acceptedReceipt()), { status: "accepted" });
-  assert.deepEqual(await verify({ value: acceptedReceipt() }), { status: "accepted" });
+  assert.deepEqual(await verify(acceptedReceipt()), { status: "accepted", reportSequence: 0 });
+  assert.deepEqual(await verify({ value: acceptedReceipt() }), { status: "accepted", reportSequence: 0 });
 
   const mismatches = [
     acceptedReceipt([event({ from_address: "0x445" })]),
-    acceptedReceipt([event({ keys: ["0x999", INPUT.reportIdHash] })]),
-    acceptedReceipt([event({ keys: [SELECTOR, "0x999"] })]),
+    acceptedReceipt([event({ keys: ["0x999", "0x0", INPUT.reportIdHash] })]),
+    acceptedReceipt([event({ keys: [SELECTOR, "0x0", "0x999"] })]),
+    acceptedReceipt([event({ keys: [SELECTOR, "0x20000000000000", INPUT.reportIdHash] })]),
     acceptedReceipt([event({ data: ["0x999", `0x${"22".repeat(16)}`, INPUT.authorPublicKeyHash] })]),
     acceptedReceipt([event({ data: [`0x${"11".repeat(16)}`, `0x${"22".repeat(16)}`, "0x999"] })]),
     acceptedReceipt([]),
@@ -79,7 +80,7 @@ test("receipt proof requires exactly one valid matching transaction hash alias",
     transaction_hash: undefined,
     transactionHash: "0x0abc",
   }));
-  assert.deepEqual(camelOnly, { status: "accepted" });
+  assert.deepEqual(camelOnly, { status: "accepted", reportSequence: 0 });
 
   for (const receipt of [
     acceptedReceipt([event()], { transaction_hash: undefined }),

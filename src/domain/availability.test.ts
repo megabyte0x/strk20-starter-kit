@@ -141,6 +141,7 @@ function signedBatchValue(
 function rawBatch(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     sequence: 0,
+    reportCount: 1,
     previousBatchSha256: null,
     generatedAt: "2026-07-28T13:00:00.000Z",
     votes: [vote()],
@@ -158,6 +159,7 @@ function batch(
 ): SignalBatch {
   return buildSignalBatch({
     sequence,
+    reportCount: 1,
     previousSignedArtifact,
     generatedAt: `2026-07-28T13:0${sequence}:00.000Z`,
     votes: [vote()],

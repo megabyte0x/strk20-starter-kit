@@ -55,13 +55,14 @@ test("publication invoke emits the released artifact fixture as minimal wallet f
   );
 });
 
-test("batch anchor calldata has only sequence and the signed artifact digest pair", () => {
-  const calldata = anchorBatchCalldata("0x0005", EMPTY_SIGNED_BATCH_SHA256);
+test("batch anchor calldata binds sequence, exclusive report frontier, and artifact digest", () => {
+  const calldata = anchorBatchCalldata("0x0005", "0x0007", EMPTY_SIGNED_BATCH_SHA256);
 
   assert.deepEqual(calldata, [
     "0x5",
+    "0x7",
     "0xe3b0c44298fc1c149afbf4c8996fb924",
     "0x27ae41e4649b934ca495991b7852b855",
   ]);
-  assert.equal(calldata.length, 3);
+  assert.equal(calldata.length, 4);
 });

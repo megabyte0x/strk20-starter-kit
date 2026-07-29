@@ -31,6 +31,7 @@ export type PublishAnchorInvokeCalldata = readonly [
 
 export type AnchorBatchCalldata = readonly [
   sequence: string,
+  reportCount: string,
   signedArtifactSha256High: string,
   signedArtifactSha256Low: string,
 ];
@@ -66,9 +67,10 @@ export function buildPublishAnchorInvoke(
   ];
 }
 
-/** Exact three-argument calldata for the operator-only `anchor_batch` call. */
+/** Exact four-argument calldata for the operator-only `anchor_batch` call. */
 export function anchorBatchCalldata(
   sequence: FeltInput,
+  reportCount: FeltInput,
   signedArtifactSha256: string,
 ): AnchorBatchCalldata {
   const [artifactHigh, artifactLow] = feltPairFromSha256Hex(
@@ -77,6 +79,7 @@ export function anchorBatchCalldata(
 
   return [
     toMinimalHex(sequence),
+    toMinimalHex(reportCount),
     toMinimalHex(artifactHigh),
     toMinimalHex(artifactLow),
   ];

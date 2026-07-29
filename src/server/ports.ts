@@ -39,7 +39,10 @@ export interface PublicationAnchorVerificationInput {
 export interface PublicationAnchorVerifier {
   verifyReportPublished(
     input: PublicationAnchorVerificationInput,
-  ): Promise<{ status: "accepted" | "pending" | "failed"; reason?: string }>;
+  ): Promise<
+    | { status: "accepted"; reportSequence: number }
+    | { status: "pending" | "failed"; reason?: string }
+  >;
 }
 
 export interface CommitmentVerification {

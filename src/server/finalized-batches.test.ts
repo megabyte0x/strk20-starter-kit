@@ -44,6 +44,7 @@ function artifact(
 ): SignedSignalBatchArtifact {
   const batch: SignedSignalBatchArtifact["batch"] = {
     sequence,
+    reportCount: 1,
     previousBatchSha256: previous ? sha256Hex(previous) : null,
     generatedAt: `2026-07-28T18:0${sequence}:00.000Z`,
     votes: [
@@ -102,6 +103,7 @@ function finalizeInput(
     event: {
       emitter: "0X0000000000000ABC",
       sequence: rpcFelt(value.batch.sequence),
+      reportCount: rpcFelt(value.batch.reportCount),
       batchSha256High: rpcFelt(high),
       batchSha256Low: rpcFelt(low),
       previousBatchSha256High: rpcFelt(previousHigh),
@@ -128,7 +130,13 @@ function acceptedReceipt(value: SignedSignalBatchArtifact): Record<string, unkno
       {
         from_address: "0X0000000000000ABC",
         keys: [BATCH_ANCHORED_SELECTOR, rpcFelt(value.batch.sequence)],
-        data: [rpcFelt(high), rpcFelt(low), rpcFelt(previousHigh), rpcFelt(previousLow)],
+        data: [
+          rpcFelt(value.batch.reportCount),
+          rpcFelt(high),
+          rpcFelt(low),
+          rpcFelt(previousHigh),
+          rpcFelt(previousLow),
+        ],
       },
     ],
   };
@@ -158,6 +166,7 @@ test("latest returns only atomically finalized artifacts and round-trips normali
     event: {
       emitter: "0xabc",
       sequence: "0x0",
+      reportCount: "0x1",
       batchSha256High: `0x${BigInt(high).toString(16)}`,
       batchSha256Low: `0x${BigInt(low).toString(16)}`,
       previousBatchSha256High: "0x0",
@@ -209,10 +218,11 @@ test("rejects wrong receipt status, event identity, digest fields, field counts,
     (receipt) => { receipt.events[0].from_address = "0xdef"; },
     (receipt) => { receipt.events[0].keys[0] = "0x123"; },
     (receipt) => { receipt.events[0].keys[1] = "0x1"; },
-    (receipt) => { receipt.events[0].data[0] = "0x1"; },
+    (receipt) => { receipt.events[0].data[0] = "0x2"; },
     (receipt) => { receipt.events[0].data[1] = "0x1"; },
     (receipt) => { receipt.events[0].data[2] = "0x1"; },
     (receipt) => { receipt.events[0].data[3] = "0x1"; },
+    (receipt) => { receipt.events[0].data[4] = "0x1"; },
     (receipt) => { receipt.events[0].keys.push("0x0"); },
     (receipt) => { receipt.events[0].data.push("0x0"); },
     (receipt) => { receipt.events = []; },

@@ -37,6 +37,7 @@ const SIGNATURE_FIELDS = ["r", "s"] as const;
 const SIGNED_BATCH_FIELDS = ["version", "batch", "attestation"] as const;
 const BATCH_FIELDS = [
   "sequence",
+  "reportCount",
   "previousBatchSha256",
   "generatedAt",
   "votes",
@@ -169,6 +170,9 @@ function signalBatch(value: unknown): value is SignalBatch {
     typeof value.sequence === "number" &&
     Number.isSafeInteger(value.sequence) &&
     value.sequence >= 0 &&
+    typeof value.reportCount === "number" &&
+    Number.isSafeInteger(value.reportCount) &&
+    value.reportCount >= 0 &&
     (value.previousBatchSha256 === null ||
       (typeof value.previousBatchSha256 === "string" &&
         CANONICAL_SHA256.test(value.previousBatchSha256))) &&
@@ -176,6 +180,7 @@ function signalBatch(value: unknown): value is SignalBatch {
     Array.isArray(value.votes) &&
     value.votes.every(publicVoteRecord) &&
     Array.isArray(value.tipAggregates) &&
+    value.tipAggregates.length === value.reportCount &&
     value.tipAggregates.every(tipAggregate)
   );
 }
@@ -240,6 +245,7 @@ export function signalBatchAttestationMessage(batch: SignalBatch): string {
 
 export function buildSignalBatch(input: {
   sequence: number;
+  reportCount: number;
   previousSignedArtifact: SignedSignalBatchArtifact | null;
   generatedAt: string;
   votes: SignalBatch["votes"];
@@ -247,6 +253,7 @@ export function buildSignalBatch(input: {
 }): SignalBatch {
   return {
     sequence: input.sequence,
+    reportCount: input.reportCount,
     previousBatchSha256: input.previousSignedArtifact
       ? sha256Hex(input.previousSignedArtifact)
       : null,
@@ -271,6 +278,8 @@ function hasUniqueSnapshotState(batch: SignalBatch): boolean {
     if (aggregatePosts.has(aggregate.postId)) return false;
     aggregatePosts.add(aggregate.postId);
   }
+  if (aggregatePosts.size !== batch.reportCount) return false;
+  if (batch.votes.some((vote) => !aggregatePosts.has(vote.postId))) return false;
   return true;
 }
 
@@ -287,6 +296,7 @@ export function verifySignedBatchChain(
       const expectedPrevious = index === 0 ? null : sha256Hex(artifacts[index - 1]);
       if (
         artifact.batch.sequence !== index ||
+        (index > 0 && artifact.batch.reportCount < artifacts[index - 1].batch.reportCount) ||
         artifact.batch.previousBatchSha256 !== expectedPrevious ||
         !hasUniqueSnapshotState(artifact.batch) ||
         !signatureVerifier(

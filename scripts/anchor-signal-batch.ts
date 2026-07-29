@@ -26,6 +26,7 @@ import {
   decideSignalBatchSequence,
   normalizeNonzeroStarkFieldElement,
   normalizeStarkCurvePrivateKey,
+  reportFrontierForState,
   signSignalBatch,
   type StagedSignalBatchRecord,
   type SubmittedSignalBatchRecord,
@@ -133,7 +134,10 @@ async function readExistingRepository(dataDirectory: string): Promise<DatabaseSt
 async function helperView(
   provider: RpcProvider,
   helperAddress: string,
-  entrypoint: "get_operator_attestation_public_key" | "get_next_batch_sequence",
+  entrypoint:
+    | "get_operator_attestation_public_key"
+    | "get_next_batch_sequence"
+    | "get_published_report_count",
 ): Promise<string> {
   const result = await provider.callContract({
     contractAddress: helperAddress,
@@ -146,6 +150,17 @@ async function helperView(
   return result[0];
 }
 
+export function normalizeHelperReportCount(value: unknown): number {
+  if (typeof value !== "string" || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/.test(value)) {
+    throw new Error("Malformed get_published_report_count helper response");
+  }
+  const count = BigInt(value);
+  if (count > (1n << 64n) - 1n || count > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("Helper publication count exceeds the supported safe integer range");
+  }
+  return Number(count);
+}
+
 async function prepareStage(input: {
   dataDirectory: string;
   stageStore: FileSignalBatchStageStore;
@@ -153,6 +168,7 @@ async function prepareStage(input: {
   operatorPublicKey: string;
   operatorPrivateKey: string;
   previous: SignedSignalBatchArtifact | null;
+  publishedReportCount: number;
   ipfsApiUrl?: string;
   now: () => Date;
 }): Promise<{
@@ -166,6 +182,9 @@ async function prepareStage(input: {
   });
   const existing = await stageStore.load(input.previous);
   if (existing !== null) {
+    if (existing.artifact.batch.reportCount > input.publishedReportCount) {
+      throw new Error("Staged report frontier exceeds the helper publication count");
+    }
     const stored = await contentStore.putPublicArtifact(existing.artifact);
     if (stored.cid !== existing.artifactCid) {
       throw new Error("Staged signal batch content CID mismatch");
@@ -174,7 +193,17 @@ async function prepareStage(input: {
   }
 
   const state = await readExistingRepository(input.dataDirectory);
-  const batch = assembleSignalBatch(state, input.previous, input.now().toISOString());
+  const reportCount = reportFrontierForState(
+    state,
+    input.publishedReportCount,
+    input.previous?.batch.reportCount ?? 0,
+  );
+  const batch = assembleSignalBatch(
+    state,
+    input.previous,
+    input.now().toISOString(),
+    reportCount,
+  );
   const artifact = signSignalBatch(batch, input.operatorPrivateKey);
   const artifactSha256 = sha256Hex(artifact);
   const expectedCid = cidV1FromSha256Hex(artifactSha256);
@@ -365,6 +394,12 @@ export async function anchorSignalBatch(
     operatorAttestationPrivateKey,
     helperPublicKey,
   );
+  const publishedReportCountValue = await helperView(
+    provider,
+    helperAddress,
+    "get_published_report_count",
+  );
+  const publishedReportCount = normalizeHelperReportCount(publishedReportCountValue);
   const finalizedStore = new FileFinalizedBatchStore(
     dataDirectory,
     helperAddress,
@@ -385,6 +420,7 @@ export async function anchorSignalBatch(
     operatorPublicKey,
     operatorPrivateKey: operatorAttestationPrivateKey,
     previous,
+    publishedReportCount,
     ipfsApiUrl: environment.CANARY_IPFS_API_URL,
     now,
   });
@@ -421,6 +457,7 @@ export async function anchorSignalBatch(
       const descriptor = buildSignalBatchAnchorCall(
         helperAddress,
         stage.artifact.batch.sequence,
+        stage.artifact.batch.reportCount,
         stage.artifactSha256,
       );
       const call: Call = {

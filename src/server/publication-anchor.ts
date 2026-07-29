@@ -57,6 +57,15 @@ function exactFeltArray(value: unknown, length: number): string[] | null {
   return normalized.every((entry): entry is string => entry !== null) ? normalized : null;
 }
 
+function safeSequence(value: string): number | null {
+  try {
+    const numeric = num.toBigInt(value);
+    return numeric <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(numeric) : null;
+  } catch {
+    return null;
+  }
+}
+
 function failed(
   reason: string,
 ): { status: "failed"; reason: string } {
@@ -126,30 +135,32 @@ export class StarknetPublicationAnchorVerifier implements PublicationAnchorVerif
       .map((felt) => normalizedFelt(felt)) as [string, string];
 
     const events = Array.isArray(receipt.events) ? receipt.events : [];
-    const matching = events.filter((candidate) => {
+    const matchingSequences = events.flatMap((candidate) => {
       const event = object(candidate);
       if (!event || normalizedFelt(event.from_address ?? event.fromAddress) !== helperAddress) {
-        return false;
+        return [];
       }
-      const keys = exactFeltArray(event.keys, 2);
+      const keys = exactFeltArray(event.keys, 3);
       const data = exactFeltArray(event.data, 3);
-      return Boolean(
+      const reportSequence = keys ? safeSequence(keys[1]) : null;
+      return (
         keys &&
         data &&
+        reportSequence !== null &&
         keys[0] === REPORT_PUBLISHED_SELECTOR &&
-        keys[1] === reportIdHash &&
+        keys[2] === reportIdHash &&
         data[0] === digestHigh &&
         data[1] === digestLow &&
-        data[2] === authorPublicKeyHash,
-      );
+        data[2] === authorPublicKeyHash
+      ) ? [reportSequence] : [];
     });
 
-    if (matching.length !== 1) {
+    if (matchingSequences.length !== 1) {
       return failed(
         "REPORT_PUBLISHED_EVENT_MISMATCH",
       );
     }
-    return { status: "accepted" as const };
+    return { status: "accepted" as const, reportSequence: matchingSequences[0] };
   }
 }
 

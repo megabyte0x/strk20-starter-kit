@@ -22,12 +22,18 @@ pub trait ICanaryPublicationHelper<TState> {
     ) -> Span<OpenNoteDeposit>;
 
     fn anchor_batch(
-        ref self: TState, sequence: u64, batch_sha256_high: u128, batch_sha256_low: u128,
+        ref self: TState,
+        sequence: u64,
+        report_count: u64,
+        batch_sha256_high: u128,
+        batch_sha256_low: u128,
     );
 
     fn is_report_published(self: @TState, report_id_hash: felt252) -> bool;
     fn get_operator_attestation_public_key(self: @TState) -> felt252;
     fn get_next_batch_sequence(self: @TState) -> u64;
+    fn get_published_report_count(self: @TState) -> u64;
+    fn get_last_batch_report_count(self: @TState) -> u64;
     fn get_last_batch_digest(self: @TState) -> (u128, u128);
 }
 
@@ -50,6 +56,7 @@ pub mod CanaryPublicationHelper {
         pub const REPORT_PUBLISHED: felt252 = 'REPORT_PUBLISHED';
         pub const APPROVAL_FAILED: felt252 = 'APPROVAL_FAILED';
         pub const BAD_SEQUENCE: felt252 = 'BAD_SEQUENCE';
+        pub const BAD_REPORT_FRONTIER: felt252 = 'BAD_REPORT_FRONTIER';
         pub const ZERO_BATCH_DIGEST: felt252 = 'ZERO_BATCH_DIGEST';
     }
 
@@ -59,7 +66,9 @@ pub mod CanaryPublicationHelper {
         operator_account_address: ContractAddress,
         operator_attestation_public_key: felt252,
         published_report_ids: Map<felt252, bool>,
+        published_report_count: u64,
         next_batch_sequence: u64,
+        last_batch_report_count: u64,
         last_batch_sha256_high: u128,
         last_batch_sha256_low: u128,
     }
@@ -74,6 +83,8 @@ pub mod CanaryPublicationHelper {
     #[derive(Copy, Drop, Debug, PartialEq, starknet::Event)]
     pub struct ReportPublished {
         #[key]
+        pub report_sequence: u64,
+        #[key]
         pub report_id_hash: felt252,
         pub artifact_sha256_high: u128,
         pub artifact_sha256_low: u128,
@@ -84,6 +95,7 @@ pub mod CanaryPublicationHelper {
     pub struct BatchAnchored {
         #[key]
         pub sequence: u64,
+        pub report_count: u64,
         pub batch_sha256_high: u128,
         pub batch_sha256_low: u128,
         pub previous_batch_sha256_high: u128,
@@ -135,7 +147,9 @@ pub mod CanaryPublicationHelper {
                 !self.published_report_ids.entry(report_id_hash).read(), errors::REPORT_PUBLISHED,
             );
 
+            let report_sequence = self.published_report_count.read();
             self.published_report_ids.entry(report_id_hash).write(true);
+            self.published_report_count.write(report_sequence + 1);
 
             // Consume the report before calling the caller-supplied token. A
             // failed/reverted approval rolls this effect back atomically.
@@ -146,6 +160,7 @@ pub mod CanaryPublicationHelper {
             self
                 .emit(
                     ReportPublished {
+                        report_sequence,
                         report_id_hash,
                         artifact_sha256_high,
                         artifact_sha256_low,
@@ -157,18 +172,28 @@ pub mod CanaryPublicationHelper {
         }
 
         fn anchor_batch(
-            ref self: ContractState, sequence: u64, batch_sha256_high: u128, batch_sha256_low: u128,
+            ref self: ContractState,
+            sequence: u64,
+            report_count: u64,
+            batch_sha256_high: u128,
+            batch_sha256_low: u128,
         ) {
             assert(
                 get_caller_address() == self.operator_account_address.read(), errors::BAD_OPERATOR,
             );
             assert(sequence == self.next_batch_sequence.read(), errors::BAD_SEQUENCE);
+            assert(
+                report_count >= self.last_batch_report_count.read()
+                    && report_count <= self.published_report_count.read(),
+                errors::BAD_REPORT_FRONTIER,
+            );
             assert(batch_sha256_high != 0 || batch_sha256_low != 0, errors::ZERO_BATCH_DIGEST);
 
             self
                 .emit(
                     BatchAnchored {
                         sequence,
+                        report_count,
                         batch_sha256_high,
                         batch_sha256_low,
                         previous_batch_sha256_high: self.last_batch_sha256_high.read(),
@@ -177,6 +202,7 @@ pub mod CanaryPublicationHelper {
                 );
             self.last_batch_sha256_high.write(batch_sha256_high);
             self.last_batch_sha256_low.write(batch_sha256_low);
+            self.last_batch_report_count.write(report_count);
             self.next_batch_sequence.write(sequence + 1);
         }
 
@@ -190,6 +216,14 @@ pub mod CanaryPublicationHelper {
 
         fn get_next_batch_sequence(self: @ContractState) -> u64 {
             self.next_batch_sequence.read()
+        }
+
+        fn get_published_report_count(self: @ContractState) -> u64 {
+            self.published_report_count.read()
+        }
+
+        fn get_last_batch_report_count(self: @ContractState) -> u64 {
+            self.last_batch_report_count.read()
         }
 
         fn get_last_batch_digest(self: @ContractState) -> (u128, u128) {

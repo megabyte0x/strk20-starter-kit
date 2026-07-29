@@ -24,6 +24,7 @@ import {
   deriveOperatorAttestationPublicKey,
   normalizeNonzeroStarkFieldElement,
   normalizeStarkCurvePrivateKey,
+  reportFrontierForState,
   signSignalBatch,
 } from "./signal-batches";
 
@@ -59,6 +60,7 @@ function previousArtifact(): SignedSignalBatchArtifact {
     version: "canary-signed-signal-batch-v1",
     batch: {
       sequence: 4,
+      reportCount: 1,
       previousBatchSha256: `0x${"11".repeat(32)}`,
       generatedAt: "2026-07-28T17:00:00.000Z",
       votes: [
@@ -144,6 +146,7 @@ function state(): DatabaseState {
         publishedAt: "2026-07-28T12:00:00.000Z",
         confirmationKind: "chain",
         payoutState: "open",
+        anchorReportSequence: 1,
         publicationStatus: "anchored",
       },
       {
@@ -156,6 +159,7 @@ function state(): DatabaseState {
         confirmationKind: "chain",
         payoutState: "closed",
         payoutId: "forbidden-payout-id",
+        anchorReportSequence: 0,
         publicationStatus: "anchored",
       },
       {
@@ -287,10 +291,11 @@ function state(): DatabaseState {
 
 test("assembles a deterministic anchored-only full snapshot with anonymous tip points", () => {
   const prior = previousArtifact();
-  const batch = assembleSignalBatch(state(), prior, GENERATED_AT);
+  const batch = assembleSignalBatch(state(), prior, GENERATED_AT, 2);
 
   const expected: SignalBatch = {
     sequence: 5,
+    reportCount: 2,
     previousBatchSha256: sha256Hex(prior),
     generatedAt: GENERATED_AT,
     votes: [
@@ -341,13 +346,41 @@ test("uses current state as a full replacement rather than carrying prior signal
   current.votes = [];
   current.tips = [];
 
-  const batch = assembleSignalBatch(current, previousArtifact(), GENERATED_AT);
+  const batch = assembleSignalBatch(current, previousArtifact(), GENERATED_AT, 2);
 
   assert.deepEqual(batch.votes, []);
   assert.deepEqual(batch.tipAggregates, [
     { postId: "post-a", tipBoost: 0, walletTipPoints: [], tipsOpen: false },
     { postId: "post-b", tipBoost: 0, walletTipPoints: [], tipsOpen: true },
   ]);
+});
+
+test("advances only through the contiguous repository-visible report prefix", () => {
+  const current = state();
+  current.posts.find((post) => post.id === "post-b")!.anchorReportSequence = 2;
+
+  assert.equal(reportFrontierForState(current, 3, 0), 1);
+  assert.deepEqual(
+    assembleSignalBatch(current, null, GENERATED_AT, 1).tipAggregates.map((row) => row.postId),
+    ["post-a"],
+  );
+  assert.throws(
+    () => reportFrontierForState(current, 3, 2),
+    /previously finalized report sequence 1 is missing/i,
+  );
+});
+
+test("rejects an assembly frontier with a missing sequence or a rewind", () => {
+  const current = state();
+  current.posts.find((post) => post.id === "post-b")!.anchorReportSequence = 2;
+  assert.throws(
+    () => assembleSignalBatch(current, null, GENERATED_AT, 2),
+    /missing anchored report sequence 1/i,
+  );
+  assert.throws(
+    () => assembleSignalBatch(state(), previousArtifact(), GENERATED_AT, 0),
+    /report frontier cannot decrease/i,
+  );
 });
 
 test("rejects two persisted voters that normalize to the same wallet on one post", () => {
@@ -358,7 +391,7 @@ test("rejects two persisted voters that normalize to the same wallet on one post
   ];
 
   assert.throws(
-    () => assembleSignalBatch(current, null, GENERATED_AT),
+    () => assembleSignalBatch(current, null, GENERATED_AT, 2),
     /duplicate normalized voter/i,
   );
 });
@@ -366,18 +399,18 @@ test("rejects two persisted voters that normalize to the same wallet on one post
 test("fails closed for complete but invalid proof data while omitting legacy rows", () => {
   const legacy = state();
   legacy.votes = [vote({ chainId: undefined })];
-  assert.deepEqual(assembleSignalBatch(legacy, null, GENERATED_AT).votes, []);
+  assert.deepEqual(assembleSignalBatch(legacy, null, GENERATED_AT, 2).votes, []);
 
   const invalid = state();
   invalid.votes = [vote({ signature: ["not-a-felt", "0x2"] })];
   assert.throws(
-    () => assembleSignalBatch(invalid, null, GENERATED_AT),
+    () => assembleSignalBatch(invalid, null, GENERATED_AT, 2),
     /invalid vote proof/i,
   );
 });
 
 test("derives the real Stark public key and emits a minimal valid attestation", () => {
-  const batch = assembleSignalBatch(state(), null, GENERATED_AT);
+  const batch = assembleSignalBatch(state(), null, GENERATED_AT, 2);
   const publicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
   const artifact = signSignalBatch(batch, OPERATOR_PRIVATE_KEY);
 
@@ -404,7 +437,7 @@ test("atomically stages and reuses the exact signed artifact", async () => {
   const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
   const store = new FileSignalBatchStageStore(directory, "0X000ABC", operatorPublicKey);
   const artifact = signSignalBatch(
-    assembleSignalBatch(state(), null, GENERATED_AT),
+    assembleSignalBatch(state(), null, GENERATED_AT, 2),
     OPERATOR_PRIVATE_KEY,
   );
   const digest = sha256Hex(artifact);
@@ -424,8 +457,15 @@ test("atomically stages and reuses the exact signed artifact", async () => {
     canonicalJson(first),
   );
 
+  const laterState = state();
+  laterState.posts.push({
+    ...laterState.posts[0],
+    id: "post-c",
+    reportId: "report-c",
+    anchorReportSequence: 2,
+  });
   const later = signSignalBatch(
-    assembleSignalBatch(state(), null, "2026-07-28T18:01:00.000Z"),
+    assembleSignalBatch(laterState, null, "2026-07-28T18:01:00.000Z", 3),
     OPERATOR_PRIVATE_KEY,
   );
   assert.deepEqual(
@@ -441,7 +481,7 @@ test("rejects staged mutation, corruption, and finalized-link mismatch", async (
   const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
   const store = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
   const artifact = signSignalBatch(
-    assembleSignalBatch(state(), null, GENERATED_AT),
+    assembleSignalBatch(state(), null, GENERATED_AT, 2),
     OPERATOR_PRIVATE_KEY,
   );
   await store.stage(artifact, cidV1FromSha256Hex(sha256Hex(artifact)), null);
@@ -466,7 +506,7 @@ test("rejects an invalid operator attestation before the first stage write", asy
   const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
   const store = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
   const forged = signSignalBatch(
-    assembleSignalBatch(state(), null, GENERATED_AT),
+    assembleSignalBatch(state(), null, GENERATED_AT, 2),
     OPERATOR_PRIVATE_KEY,
   );
   forged.attestation.s = "0x1";
@@ -483,7 +523,7 @@ test("journals one normalized submitted transaction for the exact immutable stag
   const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
   const store = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
   const artifact = signSignalBatch(
-    assembleSignalBatch(state(), null, GENERATED_AT),
+    assembleSignalBatch(state(), null, GENERATED_AT, 2),
     OPERATOR_PRIVATE_KEY,
   );
   const stage = await store.stage(
@@ -527,7 +567,7 @@ test("restart clears only an exact prior-sequence journal already finalized loca
   const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
   const store = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
   const artifact = signSignalBatch(
-    assembleSignalBatch(state(), null, GENERATED_AT),
+    assembleSignalBatch(state(), null, GENERATED_AT, 2),
     OPERATOR_PRIVATE_KEY,
   );
   const stage = await store.stage(
@@ -557,7 +597,7 @@ test("restart clears only an exact prior-sequence journal already finalized loca
   assert.equal((await store.loadSubmittedTransaction(stage))?.transactionHash, "0xee");
 
   const differentFinalizedArtifact = signSignalBatch(
-    assembleSignalBatch(state(), null, "2026-07-28T13:06:00.000Z"),
+    assembleSignalBatch(state(), null, "2026-07-28T13:06:00.000Z", 2),
     OPERATOR_PRIVATE_KEY,
   );
   await assert.rejects(
@@ -586,7 +626,7 @@ test("leaves a finalized prior-sequence stage harmless across the crash window",
   const directory = await makeDirectory();
   const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
   const artifact = signSignalBatch(
-    assembleSignalBatch(state(), null, GENERATED_AT),
+    assembleSignalBatch(state(), null, GENERATED_AT, 2),
     OPERATOR_PRIVATE_KEY,
   );
   const digest = sha256Hex(artifact);
@@ -604,6 +644,7 @@ test("leaves a finalized prior-sequence stage harmless across the crash window",
     event: {
       emitter: "0xabc",
       sequence: "0x0",
+      reportCount: "0x2",
       batchSha256High: high,
       batchSha256Low: low,
       previousBatchSha256High: "0x0",
@@ -620,7 +661,7 @@ test("leaves a finalized prior-sequence stage harmless across the crash window",
   ));
 
   const next = signSignalBatch(
-    assembleSignalBatch(state(), latest, "2026-07-28T18:01:00.000Z"),
+    assembleSignalBatch(state(), latest, "2026-07-28T18:01:00.000Z", 2),
     OPERATOR_PRIVATE_KEY,
   );
   const nextDigest = sha256Hex(next);
@@ -649,15 +690,15 @@ test("elects one immutable canonical winner when two seq1 candidates race", asyn
   const directory = await makeDirectory();
   const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
   const previous = signSignalBatch(
-    assembleSignalBatch(state(), null, GENERATED_AT),
+    assembleSignalBatch(state(), null, GENERATED_AT, 2),
     OPERATOR_PRIVATE_KEY,
   );
   const firstCandidate = signSignalBatch(
-    assembleSignalBatch(state(), previous, "2026-07-28T18:01:00.000Z"),
+    assembleSignalBatch(state(), previous, "2026-07-28T18:01:00.000Z", 2),
     OPERATOR_PRIVATE_KEY,
   );
   const secondCandidate = signSignalBatch(
-    assembleSignalBatch(state(), previous, "2026-07-28T18:02:00.000Z"),
+    assembleSignalBatch(state(), previous, "2026-07-28T18:02:00.000Z", 2),
     OPERATOR_PRIVATE_KEY,
   );
   const firstStore = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
@@ -735,13 +776,14 @@ test("selects only normal or one-ahead recovery and rejects divergence", () => {
   assert.throws(() => decideSignalBatchSequence(7, 5), /reconciliation/i);
 });
 
-test("builds exactly one anchor_batch call with the exact three-felt calldata", () => {
+test("builds exactly one anchor_batch call with the exact frontier-bound calldata", () => {
   const digest = `0x${"11".repeat(16)}${"22".repeat(16)}`;
-  assert.deepEqual(buildSignalBatchAnchorCall("0X000ABC", 5, digest), {
+  assert.deepEqual(buildSignalBatchAnchorCall("0X000ABC", 5, 7, digest), {
     contractAddress: "0xabc",
     entrypoint: "anchor_batch",
     calldata: [
       "0x5",
+      "0x7",
       `0x${"11".repeat(16)}`,
       `0x${"22".repeat(16)}`,
     ],

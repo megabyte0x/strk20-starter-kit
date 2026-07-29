@@ -81,6 +81,7 @@ interface PublicVoteRecord {
 
 interface SignalBatch {
   sequence: number;
+  reportCount: number;
   previousBatchSha256: string | null;
   generatedAt: string;
   votes: PublicVoteRecord[];
@@ -115,7 +116,7 @@ function signalBatchAttestationMessage(batch: SignalBatch) {
 }
 ```
 
-`buildSignalBatch` creates a full snapshot. Its `previousBatchSha256` is `sha256Hex(previousSignedArtifact)`, never the unsigned previous batch hash. `verifySignedBatchChain` checks sequence from zero, previous **signed artifact** digests, artifact signatures using an injected operator public key verifier, and full-snapshot uniqueness (one vote state per voter/post and one tip row per post). An empty chain is valid; a nonzero chain head, gap, rewrite, bad attestation, duplicate aggregate, or pointer to `sha256Hex(previous.batch)` is invalid.
+`buildSignalBatch` creates a full snapshot through the exclusive zero-based `reportCount` frontier. Its `previousBatchSha256` is `sha256Hex(previousSignedArtifact)`, never the unsigned previous batch hash. `verifySignedBatchChain` checks sequence from zero, nondecreasing frontiers, previous **signed artifact** digests, artifact signatures using an injected operator public key verifier, and full-snapshot uniqueness (one vote state per voter/post and exactly one tip row per included report). An empty chain is valid; a nonzero chain head, gap, rewrite, frontier rewind, bad attestation, duplicate aggregate, or pointer to `sha256Hex(previous.batch)` is invalid.
 
 Add optional persistence fields to `PostRecord` now so later tasks compile in dependency order: `releaseArtifact?`, `releaseArtifactCid?`, `releaseArtifactSha256?`, `anchorTransactionHash?`, and `publicationStatus?: "pending" | "anchored" | "failed" | "demo"`. Absence on legacy real records means unanchored; demo behavior is selected explicitly by the service mode, not inferred as chain proof.
 
@@ -134,10 +135,10 @@ Mirror the existing commitment descriptor's naming and minimal-hex normalization
 Define the operator call with exactly this interface:
 
 ```ts
-anchorBatchCalldata(sequence, signedArtifactSha256) // returns [sequence, high, low]
+anchorBatchCalldata(sequence, reportCount, signedArtifactSha256) // returns [sequence, reportCount, high, low]
 ```
 
-There is no previous-digest calldata variant. TypeScript tests must assert `CANARY_PUBLISH_DOMAIN === "CANARY_PUBLISH:V1"`, the first felt equals `0xe75efc8c2cad0fa1d85bbdd4220ed5b900b7dc26e3e55b5d60a9768f826b8d`, and the underscore string hashes differently. Tests also assert the fixture felts and that the batch call has exactly three values.
+There is no previous-digest calldata variant. TypeScript tests must assert `CANARY_PUBLISH_DOMAIN === "CANARY_PUBLISH:V1"`, the first felt equals `0xe75efc8c2cad0fa1d85bbdd4220ed5b900b7dc26e3e55b5d60a9768f826b8d`, and the underscore string hashes differently. Tests also assert the fixture felts and that the batch call has exactly four values.
 
 Run `yarn tsx --test src/contracts/canaryPublication.test.ts`. Commit `feat: describe publication artifact anchor calldata`.
 
@@ -155,13 +156,15 @@ Run `yarn tsx --test src/contracts/canaryPublication.test.ts`. Commit `feat: des
 
 Read the starter-kit event-bearing `privacy_invoke` skeleton and the awesome-strk20 escrow helper before implementing. Copy the starter kit's `OpenNoteDeposit` layout exactly; preserve the pool-only caller check and enum/domain-tag conventions.
 
-Contract storage contains the constructor-supplied pool address, operator account address, and operator attestation public key; it also contains `published_report_ids: Map<felt252, bool>`, `next_batch_sequence: u64`, and the last signed-artifact digest pair. Expose read-only views for `is_report_published(report_id_hash)`, the operator attestation public key, next sequence, and last digest. A stranger must be able to obtain publication state and the signing key from RPC + helper address alone.
+Contract storage contains the constructor-supplied pool address, operator account address, and operator attestation public key; it also contains `published_report_ids: Map<felt252, bool>`, `published_report_count: u64`, `next_batch_sequence: u64`, `last_batch_report_count: u64`, and the last signed-artifact digest pair. Expose read-only views for `is_report_published(report_id_hash)`, both report counts, the operator attestation public key, next sequence, and last digest. A stranger must be able to obtain publication state and the signing key from RPC + helper address alone.
 
 Events:
 
 ```cairo
 #[event]
 struct ReportPublished {
+    #[key]
+    report_sequence: u64,
     #[key]
     report_id_hash: felt252,
     artifact_sha256_high: u128,
@@ -173,6 +176,7 @@ struct ReportPublished {
 struct BatchAnchored {
     #[key]
     sequence: u64,
+    report_count: u64,
     batch_sha256_high: u128,
     batch_sha256_low: u128,
     previous_batch_sha256_high: u128,
@@ -180,7 +184,7 @@ struct BatchAnchored {
 }
 ```
 
-`privacy_invoke` requires its domain hash to equal `starknetKeccak("CANARY_PUBLISH:V1")`, whose exact felt is `0xe75efc8c2cad0fa1d85bbdd4220ed5b900b7dc26e3e55b5d60a9768f826b8d`; the underscore variant is invalid. After validating all other nonzero fields, it requires `published_report_ids[report_id_hash] == false`, sets it to `true`, emits `ReportPublished`, and returns the open-note span. Cairo transaction atomicity prevents a used mark without its event. `anchor_batch(sequence, batch_sha256_high, batch_sha256_low)` has exactly three arguments, permits only the stored operator account, requires `sequence == next_batch_sequence`, rejects a zero digest, emits the previous digest from storage, then advances the stored digest and sequence. The caller never supplies a previous digest.
+`privacy_invoke` requires its domain hash to equal `starknetKeccak("CANARY_PUBLISH:V1")`, whose exact felt is `0xe75efc8c2cad0fa1d85bbdd4220ed5b900b7dc26e3e55b5d60a9768f826b8d`; the underscore variant is invalid. After validating all other nonzero fields, it requires `published_report_ids[report_id_hash] == false`, sets it to `true`, assigns the current zero-based `published_report_count` as `report_sequence`, advances that count, emits `ReportPublished`, and returns the open-note span. Cairo transaction atomicity prevents a used mark or count advance without its event. `anchor_batch(sequence, report_count, batch_sha256_high, batch_sha256_low)` has exactly four arguments, permits only the stored operator account, requires `sequence == next_batch_sequence`, requires `last_batch_report_count <= report_count <= published_report_count`, rejects a zero digest, emits the frontier and previous digest from storage, then advances state. The caller never supplies a previous digest.
 
 Tests cover views/constructor values, exact equality of the Cairo domain-hash constant to the felt above, rejection of the underscore-domain hash, valid publish fields, zero-field rejection, `is_report_published` changing only after success, a second `publish_report` for the same `report_id_hash` reverting without a second event, non-operator rejection, out-of-order batch sequence rejection, exact stored previous digest in the second batch event, and state advance. Pin Scarb 2.18.0 and run the checkout-proven command `cd cairo && asdf exec scarb test`. Commit `feat: anchor publication artifacts and signed batches in Cairo`.
 
@@ -206,8 +210,10 @@ Change local public writes to store exactly `canonicalBytes(value)` with no trai
 putBytes(bytes: Uint8Array): Promise<{ cid: string }>;
 ```
 
-`KuboReplicationTarget` posts the supplied bytes to
-`/api/v0/add?cid-version=1&raw-leaves=true&hash=sha2-256&pin=true`. Derive the expected raw CIDv1 from `sha256HexBytes(bytes)` and throw if Kubo returns anything else. Inject `fetch` in the constructor for tests.
+`KuboReplicationTarget` posts the supplied bytes as one exact raw block to
+`/api/v0/block/put?cid-codec=raw&mhtype=sha2-256&mhlen=-1&pin=true&allow-big-block=false`.
+Derive the expected raw CIDv1 from `sha256HexBytes(bytes)` and throw if Kubo
+returns anything else. Inject `fetch` in the constructor for tests.
 
 Tests read stored public bytes back and assert byte-for-byte equality with `canonicalBytes`, including no newline; Kubo tests cover matching CID, mismatch, and network failure.
 
@@ -267,7 +273,7 @@ Run `yarn tsx --test src/server/canary-service.test.ts`. Commit `feat: persist s
 - Create: `src/server/finalized-batches.test.ts`
 - Modify: `src/server/ports.ts`
 
-`assembleSignalBatch(state, previousSignedArtifact, generatedAt)` includes only posts whose `publicationStatus` is `anchored`, every provable current `up`/`down` vote for those posts, and exactly one per-post aggregate derived with the existing ranking functions: `tipBoost`, `walletTipPoints`, and `tipsOpen`. A vote is provable only when voter address, intent ID, signature, and chain ID are all present; map the persisted `chainId` into `PublicVoteRecord` without a default. It is a full snapshot, never a delta; `none` and legacy vote rows are omitted. Sort votes by post ID then normalized wallet address, tip rows by post ID, and each anonymous point list numerically so the same state produces the same bytes. Canonical JSON tests must prove exact amounts, payer HMACs, tip transaction hashes, and encrypted envelopes are absent.
+`assembleSignalBatch(state, previousSignedArtifact, generatedAt, reportCount)` includes only anchored posts with a persisted unique `anchorReportSequence < reportCount`, every provable current `up`/`down` vote for those posts, and exactly one per-post aggregate derived with the existing ranking functions: `tipBoost`, `walletTipPoints`, and `tipsOpen`. A vote is provable only when voter address, intent ID, signature, and chain ID are all present; map the persisted `chainId` into `PublicVoteRecord` without a default. It is a full snapshot, never a delta; `none` and legacy vote rows are omitted. The frontier cannot decrease, and every sequence below it must be locally visible. Sort votes by post ID then normalized wallet address, tip rows by post ID, and each anonymous point list numerically so the same state produces the same bytes. Canonical JSON tests must prove exact amounts, payer HMACs, tip transaction hashes, and encrypted envelopes are absent.
 
 Create a `FinalizedSignalReader` seam and file adapter under `<dataDir>/batches/`. A finalized ledger entry stores the `SignedSignalBatchArtifact`, its SHA-256/CID, accepted transaction hash, and matching `BatchAnchored` event metadata. The writer rejects sequence gaps and digest/event mismatches and writes atomically. Its read interface returns the latest verified artifact or `null`; it must not expose staged/unaccepted artifacts.
 
@@ -294,7 +300,7 @@ Add `"anchor-batch": "tsx scripts/anchor-signal-batch.ts"`. The script:
 2. assembles a full snapshot using Task 9 and sets its pointer to `sha256Hex(previousSignedArtifact)`;
 3. computes `batchSha256 = sha256Hex(batch)`, signs the Task 2 domain-separated message with `CANARY_OPERATOR_ATTESTATION_PRIVATE_KEY`, and builds `SignedSignalBatchArtifact`;
 4. checks that the derived signing public key equals the helper's public attestation-key view;
-5. stores/replicates the signed artifact, derives its full-artifact digest, and submits exactly `anchor_batch(sequence, high, low)` from `CANARY_OPERATOR_ACCOUNT_ADDRESS`;
+5. reads the helper's published report count, chooses the largest contiguous repository-visible prefix without decreasing the prior finalized frontier, stores/replicates the signed artifact, derives its full-artifact digest, and submits exactly `anchor_batch(sequence, reportCount, high, low)` from `CANARY_OPERATOR_ACCOUNT_ADDRESS`;
 6. waits for transaction acceptance and verifies the receipt contains a matching `BatchAnchored` event emitted by the configured helper, including the contract-stored previous signed-artifact digest;
 7. only then writes the finalized ledger entry and prints the transaction hash.
 
@@ -340,13 +346,16 @@ interface PublicationAnchorVerifier {
     reportIdHash: string;
     artifactSha256: string;
     authorPublicKeyHash: string;
-  }): Promise<{ status: "accepted" | "pending" | "failed"; reason?: string }>;
+  }): Promise<
+    | { status: "accepted"; reportSequence: number }
+    | { status: "pending" | "failed"; reason?: string }
+  >;
 }
 ```
 
-Implement a Starknet RPC adapter in `publication-anchor.ts` that fetches the receipt, requires acceptance, checks event emitter equals the configured helper, and requires exactly one matching `ReportPublished` event. A transaction-hash string without that event is never accepted. Inject the adapter through `CanaryServiceFactoryOptions`/container; use an explicit demo adapter only in demo mode.
+Implement a Starknet RPC adapter in `publication-anchor.ts` that fetches the receipt, requires acceptance, checks event emitter equals the configured helper, and requires exactly one matching `ReportPublished` event in the new three-key shape. It returns the exact safe zero-based `reportSequence`, which the service persists as `anchorReportSequence`. A transaction-hash string without that event is never accepted. Inject the adapter through `CanaryServiceFactoryOptions`/container; use an explicit demo adapter only in demo mode.
 
-In real mode, missing/pending/reverted anchors may be retained with `publicationStatus` for exact-artifact retry, but `listFeed` filters them out. Once a report is anchored, the same artifact plus same accepted transaction is idempotent; any different post ID, timestamp, artifact digest, or transaction for that report returns deterministic `DUPLICATE_REPORT_PUBLICATION` and never replaces the first record. A mismatched accepted event is a hard failure and never canonical. `listFeed` uses the latest `FinalizedSignalReader` snapshot for votes, tips, `tipsOpen`, and rankings; newer repository signals remain pending. An anchored report absent from the latest snapshot receives the deterministic initial signal state: zero votes/tips and `tipsOpen: true`. Demo mode may continue its local live-state feed with an explicit non-verifiable status.
+In real mode, missing/pending/reverted anchors may be retained with `publicationStatus` for exact-artifact retry, but `listFeed` filters them out. Once a report is anchored, the same artifact plus same accepted transaction is idempotent; any different post ID, timestamp, artifact digest, or transaction for that report returns deterministic `DUPLICATE_REPORT_PUBLICATION` and never replaces the first record. A mismatched accepted event is a hard failure and never canonical. `listFeed` uses the latest `FinalizedSignalReader` snapshot for votes, tips, `tipsOpen`, and rankings only when `anchorReportSequence < reportCount`; reports at or beyond that exclusive frontier receive the deterministic initial signal state. Demo mode may continue its local live-state feed with an explicit non-verifiable status.
 
 Tests cover client-selected value reuse, accepted-transaction retry without a second wallet call, server refusal to regenerate values, exact artifact digest validation, wrong helper/event/digest/hash rejection, more than one matching receipt event rejection, pending-anchor exclusion, exact idempotent retry, deterministic conflicting duplicate rejection, retry to anchored, bare transaction-hash rejection, live-signal exclusion before a finalized batch, finalized snapshot inclusion, and demo-only local behavior.
 
@@ -372,7 +381,7 @@ The network wrapper paginates `ReportPublished` and `BatchAnchored` events from 
 1. derives each report artifact CID from its event digest, fetches exact bytes, verifies raw SHA-256 and canonical re-encoding, parses `ReleasedReportArtifact`, checks raw report ID/author key against event hashes, rejects the entire rebuild deterministically with `DUPLICATE_REPORT_PUBLICATION` if any `report_id_hash` occurs twice, and verifies the existing author release signature;
 2. derives signed-batch artifact CIDs, verifies exact bytes and every event digest, verifies sequence plus emitted previous-digest continuity over full signed artifacts, and verifies attestations using the helper's public key and `CANARY_SIGNAL_BATCH_ATTESTATION_V1` message;
 3. verifies every included wallet vote signature using the existing typed-data scheme and rejects duplicates or votes for unknown posts;
-4. combines **all** verified report artifacts with the latest fully verified signed batch snapshot, defaulting only newer reports to empty/open signals, then computes all DTO fields and sorting via the existing ranking functions/tie-breakers.
+4. combines **all** verified report artifacts with the latest fully verified signed batch snapshot, using signals only for zero-based report sequences below its exclusive `reportCount` and defaulting the remainder to empty/open signals, then computes all DTO fields and sorting via the existing ranking functions/tie-breakers.
 
 The acceptance fixture must deep-equal `CanaryService.listFeed` at the same accepted report-anchor set and finalized batch ledger boundary for every sort mode. Include adversarial cases for duplicate report hashes (including different raw IDs colliding to the same event hash), noncanonical bytes, substituted raw IDs, invalid author/attestation/vote signatures, event digest mismatch, batch gaps/rewrites, missing/mutated vote `chainId`, and a valid old snapshot with newer unanchored repository votes.
 
@@ -384,7 +393,7 @@ Run `yarn tsx --test src/domain/rebuild.test.ts`, then `yarn typecheck`. Commit 
 
 - Create: `docs/rebuild-spec.md`
 
-Document for a stranger: exact canonical-byte rule; both artifact schemas; report and batch event shapes; SHA-256-to-raw-CID derivation; the exact `CANARY_PUBLISH:V1` domain hash; contract one-time use of `report_id_hash`; deterministic duplicate-event rejection; `starknetKeccak` checks for raw report ID/author key; the unchanged author release payload; voter typed data including persisted `chainId`; the precise operator attestation message; operator public-key view; full signed-artifact chain rule; finalized-snapshot semantics; deterministic defaults for reports newer than that snapshot; ranking formulas and tie-breakers; and the `yarn rebuild-feed --helper-address …` command.
+Document for a stranger: exact canonical-byte rule; both artifact schemas; report and batch event shapes; SHA-256-to-raw-CID derivation; the exact `CANARY_PUBLISH:V1` domain hash; contract one-time use of `report_id_hash`; contiguous zero-based report sequences and exclusive nondecreasing batch frontiers; deterministic duplicate-event rejection; `starknetKeccak` checks for raw report ID/author key; the unchanged author release payload; voter typed data including persisted `chainId`; the precise operator attestation message; operator public-key view; full signed-artifact chain rule; finalized-snapshot semantics; deterministic defaults for reports outside that snapshot frontier; ranking formulas and tie-breakers; and the `yarn rebuild-feed --helper-address …` command.
 
 State that reports/votes are verified while bucketed tip aggregates and `tipsOpen` are Canary-operator-attested. Do not call them organization-signed. Do not state a publication helper is deployed unless `cairo/address.md` contains a deployment explicitly labeled for this helper with network and constructor evidence. Otherwise the spec must say there is no recorded deployment and require `--helper-address`; never invent a placeholder address.
 

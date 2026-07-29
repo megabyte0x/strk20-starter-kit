@@ -54,6 +54,7 @@ test("real feed and direct post routes expose anchored provenance while redactin
       releaseArtifactCid: "bafkrei-route-artifact",
       releaseArtifactReplication: "replicated",
       anchorTransactionHash: "0x222",
+      anchorReportSequence: 0,
       publicationStatus: "anchored",
     }],
     votes: [{
@@ -99,7 +100,7 @@ test("real feed and direct post routes expose anchored provenance while redactin
         async verify() { return { kind: "chain", valid: true }; },
       },
       publicationAnchorVerifier: {
-        async verifyReportPublished() { return { status: "accepted" }; },
+        async verifyReportPublished() { return { status: "accepted", reportSequence: 0 }; },
       },
       finalizedSignalReader: { async latest() { return null; } },
     });

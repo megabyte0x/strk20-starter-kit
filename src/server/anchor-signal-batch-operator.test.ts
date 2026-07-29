@@ -36,6 +36,7 @@ function staged(): StagedSignalBatchRecord {
     version: "canary-signed-signal-batch-v1",
     batch: {
       sequence: 0,
+      reportCount: 0,
       previousBatchSha256: null,
       generatedAt: "2026-07-29T10:00:00.000Z",
       votes: [],
@@ -74,10 +75,30 @@ function acceptedReceipt(stage: StagedSignalBatchRecord): Record<string, unknown
     events: [{
       from_address: stage.helperAddress,
       keys: [selector, "0x0"],
-      data: [high, low, "0x0", "0x0"],
+      data: ["0x0", high, low, "0x0", "0x0"],
     }],
   };
 }
+
+test("normalizes only canonical safe u64 helper report counts", () => {
+  assert.equal(operatorModule.normalizeHelperReportCount("0x0"), 0);
+  assert.equal(
+    operatorModule.normalizeHelperReportCount("0x1fffffffffffff"),
+    Number.MAX_SAFE_INTEGER,
+  );
+  for (const malformed of [undefined, 0, "0X0", "0x00", "0x01", "0xA", "1"]) {
+    assert.throws(
+      () => operatorModule.normalizeHelperReportCount(malformed),
+      /malformed get_published_report_count helper response/i,
+    );
+  }
+  for (const overflow of ["0x20000000000000", "0x10000000000000000"]) {
+    assert.throws(
+      () => operatorModule.normalizeHelperReportCount(overflow),
+      /exceeds the supported safe integer range/i,
+    );
+  }
+});
 
 test("a submitted journal reconciles only its exact transaction and fails closed while pending", async () => {
   const stage = staged();

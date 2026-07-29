@@ -72,7 +72,7 @@ export interface FinalizedSignalBatchEvidence {
 export interface SignalBatchAnchorCall {
   contractAddress: string;
   entrypoint: "anchor_batch";
-  calldata: readonly [string, string, string];
+  calldata: readonly [string, string, string, string];
 }
 
 function compareText(left: string, right: string): number {
@@ -211,6 +211,7 @@ export function decideSignalBatchSequence(
 export function buildSignalBatchAnchorCall(
   helperAddress: StarkFeltInput,
   sequence: StarkFeltInput,
+  reportCount: StarkFeltInput,
   signedArtifactSha256: string,
 ): SignalBatchAnchorCall {
   return {
@@ -218,7 +219,7 @@ export function buildSignalBatchAnchorCall(
       nonzero: true,
     }),
     entrypoint: "anchor_batch",
-    calldata: anchorBatchCalldata(sequence, signedArtifactSha256),
+    calldata: anchorBatchCalldata(sequence, reportCount, signedArtifactSha256),
   };
 }
 
@@ -740,6 +741,7 @@ export function assembleSignalBatch(
   state: DatabaseState,
   previousSignedArtifact: SignedSignalBatchArtifact | null,
   generatedAt: string,
+  reportCount: number,
 ): SignalBatch {
   if (!validTimestamp(generatedAt)) {
     throw new Error("Invalid signal batch timestamp");
@@ -750,6 +752,15 @@ export function assembleSignalBatch(
   ) {
     throw new Error("Invalid previous signed signal artifact");
   }
+  if (!Number.isSafeInteger(reportCount) || reportCount < 0) {
+    throw new Error("Invalid signal batch report frontier");
+  }
+  if (
+    previousSignedArtifact !== null &&
+    reportCount < previousSignedArtifact.batch.reportCount
+  ) {
+    throw new Error("Signal batch report frontier cannot decrease");
+  }
 
   const sequence = previousSignedArtifact === null
     ? 0
@@ -759,8 +770,26 @@ export function assembleSignalBatch(
   }
 
   const minimumTips = minimumTipByOrganization(state);
-  const anchoredPosts = state.posts
-    .filter((post) => post.publicationStatus === "anchored")
+  const reportSequences = new Map<number, DatabaseState["posts"][number]>();
+  for (const post of state.posts.filter((candidate) => candidate.publicationStatus === "anchored")) {
+    if (
+      post.anchorReportSequence === undefined ||
+      !Number.isSafeInteger(post.anchorReportSequence) ||
+      post.anchorReportSequence < 0 ||
+      reportSequences.has(post.anchorReportSequence)
+    ) {
+      throw new Error(`Invalid or duplicate anchored report sequence for post ${post.id}`);
+    }
+    reportSequences.set(post.anchorReportSequence, post);
+  }
+  for (let reportSequence = 0; reportSequence < reportCount; reportSequence += 1) {
+    if (!reportSequences.has(reportSequence)) {
+      throw new Error(`Missing anchored report sequence ${reportSequence} inside batch frontier`);
+    }
+  }
+  const anchoredPosts = [...reportSequences.entries()]
+    .filter(([reportSequence]) => reportSequence < reportCount)
+    .map(([, post]) => post)
     .sort((left, right) => compareText(left.id, right.id));
   const anchoredPostIds = new Set<string>();
   for (const post of anchoredPosts) {
@@ -809,9 +838,49 @@ export function assembleSignalBatch(
 
   return buildSignalBatch({
     sequence,
+    reportCount,
     previousSignedArtifact,
     generatedAt,
     votes,
     tipAggregates,
   });
+}
+
+/** Largest contiguous repository-visible report prefix bounded by the helper count. */
+export function reportFrontierForState(
+  state: DatabaseState,
+  publishedReportCount: number,
+  minimumReportCount: number,
+): number {
+  if (
+    !Number.isSafeInteger(publishedReportCount) ||
+    publishedReportCount < 0 ||
+    !Number.isSafeInteger(minimumReportCount) ||
+    minimumReportCount < 0 ||
+    minimumReportCount > publishedReportCount
+  ) {
+    throw new Error("Invalid report frontier bounds");
+  }
+  const sequences = new Set<number>();
+  for (const post of state.posts.filter((candidate) => candidate.publicationStatus === "anchored")) {
+    const sequence = post.anchorReportSequence;
+    if (
+      sequence === undefined ||
+      !Number.isSafeInteger(sequence) ||
+      sequence < 0 ||
+      sequence >= publishedReportCount ||
+      sequences.has(sequence)
+    ) {
+      throw new Error(`Invalid or duplicate anchored report sequence for post ${post.id}`);
+    }
+    sequences.add(sequence);
+  }
+  for (let sequence = 0; sequence < minimumReportCount; sequence += 1) {
+    if (!sequences.has(sequence)) {
+      throw new Error(`Previously finalized report sequence ${sequence} is missing`);
+    }
+  }
+  let frontier = minimumReportCount;
+  while (frontier < publishedReportCount && sequences.has(frontier)) frontier += 1;
+  return frontier;
 }

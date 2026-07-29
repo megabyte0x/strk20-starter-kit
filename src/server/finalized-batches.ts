@@ -16,6 +16,7 @@ type FeltInput = string | number | bigint;
 export interface BatchAnchoredEventInput {
   emitter: FeltInput;
   sequence: FeltInput;
+  reportCount: FeltInput;
   batchSha256High: FeltInput;
   batchSha256Low: FeltInput;
   previousBatchSha256High: FeltInput;
@@ -33,6 +34,7 @@ export interface FinalizeSignalBatchInput {
 export interface FinalizedBatchAnchoredEvent {
   emitter: string;
   sequence: string;
+  reportCount: string;
   batchSha256High: string;
   batchSha256Low: string;
   previousBatchSha256High: string;
@@ -90,6 +92,7 @@ const RECORD_FIELDS = [
 const EVENT_FIELDS = [
   "emitter",
   "sequence",
+  "reportCount",
   "batchSha256High",
   "batchSha256Low",
   "previousBatchSha256High",
@@ -155,6 +158,7 @@ function normalizeEvent(event: BatchAnchoredEventInput): FinalizedBatchAnchoredE
   return {
     emitter: normalizeNonzeroFelt(event.emitter, "event emitter"),
     sequence: normalizeFelt(event.sequence, "event sequence", U64_MAX),
+    reportCount: normalizeFelt(event.reportCount, "event report frontier", U64_MAX),
     batchSha256High: normalizeFelt(event.batchSha256High, "event digest", U128_MAX),
     batchSha256Low: normalizeFelt(event.batchSha256Low, "event digest", U128_MAX),
     previousBatchSha256High: normalizeFelt(
@@ -254,6 +258,7 @@ export function matchAcceptedBatchAnchoredReceipt(
       ? normalizedDigestPair(expected.artifact.batch.previousBatchSha256)
       : (["0x0", "0x0"] as const);
     const sequence = `0x${expected.artifact.batch.sequence.toString(16)}`;
+    const reportCount = `0x${expected.artifact.batch.reportCount.toString(16)}`;
 
     const matches: BatchAnchoredEventInput[] = [];
     for (const eventInput of receipt.events) {
@@ -263,7 +268,7 @@ export function matchAcceptedBatchAnchoredReceipt(
         !Array.isArray(event.keys) ||
         !Array.isArray(event.data) ||
         event.keys.length !== 2 ||
-        event.data.length !== 4
+        event.data.length !== 5
       ) {
         continue;
       }
@@ -271,20 +276,22 @@ export function matchAcceptedBatchAnchoredReceipt(
         !matchingReceiptFelt(event.from_address, helperAddress, "event emitter") ||
         !matchingReceiptFelt(event.keys[0], BATCH_ANCHORED_SELECTOR, "event selector") ||
         !matchingReceiptFelt(event.keys[1], sequence, "event sequence", U64_MAX) ||
-        !matchingReceiptFelt(event.data[0], batchHigh, "event digest", U128_MAX) ||
-        !matchingReceiptFelt(event.data[1], batchLow, "event digest", U128_MAX) ||
-        !matchingReceiptFelt(event.data[2], previousHigh, "event previous digest", U128_MAX) ||
-        !matchingReceiptFelt(event.data[3], previousLow, "event previous digest", U128_MAX)
+        !matchingReceiptFelt(event.data[0], reportCount, "event report frontier", U64_MAX) ||
+        !matchingReceiptFelt(event.data[1], batchHigh, "event digest", U128_MAX) ||
+        !matchingReceiptFelt(event.data[2], batchLow, "event digest", U128_MAX) ||
+        !matchingReceiptFelt(event.data[3], previousHigh, "event previous digest", U128_MAX) ||
+        !matchingReceiptFelt(event.data[4], previousLow, "event previous digest", U128_MAX)
       ) {
         continue;
       }
       matches.push({
         emitter: event.from_address as FeltInput,
         sequence: event.keys[1] as FeltInput,
-        batchSha256High: event.data[0] as FeltInput,
-        batchSha256Low: event.data[1] as FeltInput,
-        previousBatchSha256High: event.data[2] as FeltInput,
-        previousBatchSha256Low: event.data[3] as FeltInput,
+        reportCount: event.data[0] as FeltInput,
+        batchSha256High: event.data[1] as FeltInput,
+        batchSha256Low: event.data[2] as FeltInput,
+        previousBatchSha256High: event.data[3] as FeltInput,
+        previousBatchSha256Low: event.data[4] as FeltInput,
       });
     }
 
@@ -429,6 +436,7 @@ function verifyRecord(
     if (
       normalizedEvent.emitter !== candidate.helperAddress ||
       normalizedEvent.sequence !== `0x${sequence.toString(16)}` ||
+      normalizedEvent.reportCount !== `0x${candidate.artifact.batch.reportCount.toString(16)}` ||
       normalizedEvent.batchSha256High !== expectedHigh ||
       normalizedEvent.batchSha256Low !== expectedLow ||
       normalizedEvent.previousBatchSha256High !== expectedPreviousHigh ||
@@ -504,6 +512,9 @@ function makeRecord(
   }
   if (event.sequence !== `0x${artifact.batch.sequence.toString(16)}`) {
     throw new Error("Event sequence mismatch");
+  }
+  if (event.reportCount !== `0x${artifact.batch.reportCount.toString(16)}`) {
+    throw new Error("Event report frontier mismatch");
   }
 
   const [expectedHigh, expectedLow] = normalizedDigestPair(artifactSha256);

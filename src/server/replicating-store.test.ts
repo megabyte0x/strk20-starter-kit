@@ -38,6 +38,7 @@ const BATCH: SignedSignalBatchArtifact = {
   version: "canary-signed-signal-batch-v1",
   batch: {
     sequence: 0,
+    reportCount: 1,
     previousBatchSha256: null,
     generatedAt: "2026-07-28T13:05:00.000Z",
     votes: [

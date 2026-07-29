@@ -218,6 +218,8 @@ fn constructor_sets_public_verification_views_and_rejects_zero_critical_configur
 
     assert_eq!(helper.get_operator_attestation_public_key(), OPERATOR_ATTESTATION_PUBLIC_KEY);
     assert_eq!(helper.get_next_batch_sequence(), 0);
+    assert_eq!(helper.get_published_report_count(), 0);
+    assert_eq!(helper.get_last_batch_report_count(), 0);
     assert_eq!(helper.get_last_batch_digest(), (0, 0));
     assert(!helper.is_report_published(REPORT_ID_HASH), 'report must start unused');
 
@@ -309,6 +311,7 @@ fn pool_publish_approves_and_returns_exact_open_note_then_emits_and_marks_report
         Some(
             CanaryPublicationHelper::Event::ReportPublished(
                 CanaryPublicationHelper::ReportPublished {
+                    report_sequence: 0,
                     report_id_hash: REPORT_ID_HASH,
                     artifact_sha256_high: ARTIFACT_SHA256_HIGH,
                     artifact_sha256_low: ARTIFACT_SHA256_LOW,
@@ -317,6 +320,7 @@ fn pool_publish_approves_and_returns_exact_open_note_then_emits_and_marks_report
             ),
         ),
     );
+    assert_eq!(helper.get_published_report_count(), 1);
     assert_eq!(pop_log_raw(helper.contract_address), None);
 }
 
@@ -374,6 +378,7 @@ fn replay_guard_is_consumed_before_token_callback_and_only_outer_publish_emits()
         Some(
             CanaryPublicationHelper::Event::ReportPublished(
                 CanaryPublicationHelper::ReportPublished {
+                    report_sequence: 0,
                     report_id_hash: REPORT_ID_HASH,
                     artifact_sha256_high: ARTIFACT_SHA256_HIGH,
                     artifact_sha256_low: ARTIFACT_SHA256_LOW,
@@ -549,7 +554,7 @@ fn batch_anchor_rejects_non_operator_out_of_order_and_zero_digest_without_advanc
     let helper = deploy_helper();
 
     set_contract_address(address(0x999));
-    let unauthorized = array![0, 1, 2];
+    let unauthorized = array![0, 0, 1, 2];
     assert(
         call_contract_syscall(
             helper.contract_address, selector!("anchor_batch"), unauthorized.span(),
@@ -559,7 +564,7 @@ fn batch_anchor_rejects_non_operator_out_of_order_and_zero_digest_without_advanc
     );
 
     set_contract_address(address(OPERATOR));
-    let out_of_order = array![1, 1, 2];
+    let out_of_order = array![1, 0, 1, 2];
     assert(
         call_contract_syscall(
             helper.contract_address, selector!("anchor_batch"), out_of_order.span(),
@@ -567,7 +572,7 @@ fn batch_anchor_rejects_non_operator_out_of_order_and_zero_digest_without_advanc
             .is_err(),
         'out-of-order sequence must fail',
     );
-    let zero_digest = array![0, 0, 0];
+    let zero_digest = array![0, 0, 0, 0];
     assert(
         call_contract_syscall(
             helper.contract_address, selector!("anchor_batch"), zero_digest.span(),
@@ -577,6 +582,7 @@ fn batch_anchor_rejects_non_operator_out_of_order_and_zero_digest_without_advanc
     );
 
     assert_eq!(helper.get_next_batch_sequence(), 0);
+    assert_eq!(helper.get_last_batch_report_count(), 0);
     assert_eq!(helper.get_last_batch_digest(), (0, 0));
     assert_eq!(pop_log_raw(helper.contract_address), None);
 }
@@ -586,8 +592,8 @@ fn second_batch_event_uses_stored_previous_digest_then_advances_state() {
     let helper = deploy_helper();
     set_contract_address(address(OPERATOR));
 
-    helper.anchor_batch(0, 0x1111, 0x2222);
-    helper.anchor_batch(1, 0x3333, 0x4444);
+    helper.anchor_batch(0, 0, 0x1111, 0x2222);
+    helper.anchor_batch(1, 0, 0x3333, 0x4444);
 
     assert_eq!(
         pop_log(helper.contract_address),
@@ -595,6 +601,7 @@ fn second_batch_event_uses_stored_previous_digest_then_advances_state() {
             CanaryPublicationHelper::Event::BatchAnchored(
                 CanaryPublicationHelper::BatchAnchored {
                     sequence: 0,
+                    report_count: 0,
                     batch_sha256_high: 0x1111,
                     batch_sha256_low: 0x2222,
                     previous_batch_sha256_high: 0,
@@ -609,6 +616,7 @@ fn second_batch_event_uses_stored_previous_digest_then_advances_state() {
             CanaryPublicationHelper::Event::BatchAnchored(
                 CanaryPublicationHelper::BatchAnchored {
                     sequence: 1,
+                    report_count: 0,
                     batch_sha256_high: 0x3333,
                     batch_sha256_low: 0x4444,
                     previous_batch_sha256_high: 0x1111,
@@ -619,5 +627,72 @@ fn second_batch_event_uses_stored_previous_digest_then_advances_state() {
     );
     assert_eq!(pop_log_raw(helper.contract_address), None);
     assert_eq!(helper.get_next_batch_sequence(), 2);
+    assert_eq!(helper.get_last_batch_report_count(), 0);
     assert_eq!(helper.get_last_batch_digest(), (0x3333, 0x4444));
+}
+
+#[test]
+fn batch_frontier_is_exclusive_bounded_and_nondecreasing_across_interleaved_reports() {
+    let token = deploy_token();
+    let helper = deploy_helper();
+    set_contract_address(address(POOL));
+    let _ = publish_valid_report(helper, token.contract_address);
+    assert_eq!(helper.get_published_report_count(), 1);
+    let _: Option<CanaryPublicationHelper::Event> = pop_log(helper.contract_address);
+
+    set_contract_address(address(OPERATOR));
+    helper.anchor_batch(0, 0, 0x1111, 0x2222);
+
+    let beyond_published = array![1, 2, 0x3333, 0x4444];
+    assert(
+        call_contract_syscall(
+            helper.contract_address, selector!("anchor_batch"), beyond_published.span(),
+        )
+            .is_err(),
+        'future frontier failed',
+    );
+    helper.anchor_batch(1, 1, 0x3333, 0x4444);
+
+    let decreasing = array![2, 0, 0x5555, 0x6666];
+    assert(
+        call_contract_syscall(
+            helper.contract_address, selector!("anchor_batch"), decreasing.span(),
+        )
+            .is_err(),
+        'frontier rewind failed',
+    );
+
+    assert_eq!(helper.get_next_batch_sequence(), 2);
+    assert_eq!(helper.get_last_batch_report_count(), 1);
+    assert_eq!(
+        pop_log(helper.contract_address),
+        Some(
+            CanaryPublicationHelper::Event::BatchAnchored(
+                CanaryPublicationHelper::BatchAnchored {
+                    sequence: 0,
+                    report_count: 0,
+                    batch_sha256_high: 0x1111,
+                    batch_sha256_low: 0x2222,
+                    previous_batch_sha256_high: 0,
+                    previous_batch_sha256_low: 0,
+                },
+            ),
+        ),
+    );
+    assert_eq!(
+        pop_log(helper.contract_address),
+        Some(
+            CanaryPublicationHelper::Event::BatchAnchored(
+                CanaryPublicationHelper::BatchAnchored {
+                    sequence: 1,
+                    report_count: 1,
+                    batch_sha256_high: 0x3333,
+                    batch_sha256_low: 0x4444,
+                    previous_batch_sha256_high: 0x1111,
+                    previous_batch_sha256_low: 0x2222,
+                },
+            ),
+        ),
+    );
+    assert_eq!(pop_log_raw(helper.contract_address), None);
 }

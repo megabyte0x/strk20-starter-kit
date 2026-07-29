@@ -93,23 +93,25 @@ A new versioned helper alongside the commitment helper has two write operations:
 
 - `publish_report`, called through the pool via `privacy_invoke` during the
   author's release flow. It emits
-  `ReportPublished { report_id_hash, artifact_sha256_high,
+  `ReportPublished { report_sequence, report_id_hash, artifact_sha256_high,
   artifact_sha256_low, author_public_key_hash }`. The raw values are in the
   artifact; rebuild checks that `starknetKeccak(reportId)` and
   `starknetKeccak(authorPublicKey)` equal the event hashes. Domain tag:
   `CANARY_PUBLISH:V1`.
-- `anchor_batch(sequence, batch_sha256_high, batch_sha256_low)`, a plain
-  operator-only external function with exactly three arguments. It checks the
-  caller and the next sequence, emits `BatchAnchored` with the previous digest
-  read from contract storage, and only then advances sequence and digest state.
-  The caller never supplies the previous digest.
+- `anchor_batch(sequence, report_count, batch_sha256_high, batch_sha256_low)`,
+  a plain operator-only external function with exactly four arguments. It checks
+  the caller, next sequence, and nondecreasing exclusive report frontier bounded
+  by `get_published_report_count()`. It emits `BatchAnchored` with `report_count`
+  and the previous digest read from contract storage, then advances state. The
+  caller never supplies the previous digest.
 
 SHA-256 digests use a `(u128 high, u128 low)` pair because a digest exceeds
 felt252. Helper storage holds the constructor-supplied pool address, operator
 account address and operator attestation public key, plus a used-report set keyed
-by `report_id_hash`. `publish_report` rejects a used hash, marks a new hash used,
-and emits exactly one event atomically. Public views expose publication status,
-the current sequence/digest, and the attestation key, so RPC plus the helper
+by `report_id_hash`, the next zero-based report sequence, and the last anchored
+report frontier. `publish_report` rejects a used hash, marks a new hash used,
+assigns and advances `published_report_count`, and emits exactly one event atomically. Public views expose publication status,
+both report counts, the current batch sequence/digest, and the attestation key, so RPC plus the helper
 address is the complete verification interface. Attestation verification never
 depends on `/api/organizations` or another Canary endpoint.
 
@@ -126,6 +128,7 @@ interface SignedSignalBatchArtifact {
 
 interface SignalBatch {
   sequence: number;
+  reportCount: number;
   previousBatchSha256: string | null;
   generatedAt: string;
   votes: PublicVoteRecord[];
@@ -139,8 +142,8 @@ interface SignalBatch {
 ```
 
 Each batch is a full snapshot, not a delta: it includes all then-provable vote
-records and one attested tip/routing row for every canonical post at assembly
-time. An anchored report newer than the latest snapshot deterministically starts
+records and one attested tip/routing row for every report sequence below its
+exclusive `reportCount`. A report at or beyond the latest frontier deterministically starts
 with no votes, zero tip points/boost, and `tipsOpen: true` until the next batch.
 Each vote carries the verified vote's `chainId` so an independent reader can
 reconstruct the exact typed-data message; newly verified votes always persist
@@ -178,7 +181,8 @@ reader and independent rebuild at one identical signal boundary.
 In real mode, a report enters the canonical feed only after the server verifies
 that its `anchorTransactionHash` is accepted and contains a matching
 `ReportPublished` event emitted by the configured helper for that artifact
-digest, report ID hash, and author-key hash. A transaction-hash string alone is
+sequence, digest, report ID hash, and author-key hash. The exact sequence is
+persisted as `anchorReportSequence`. A transaction-hash string alone is
 not evidence. Pending or failed anchors may be retained for retry, but are
 excluded from canonical feed and post reads.
 
@@ -218,7 +222,8 @@ IPFS gateway. It:
 4. reads the operator attestation public key from the helper, verifies the latest
    fully valid signed-batch chain (sequence, stored previous digest, artifact
    continuity, event digest, and attestation), and verifies every vote signature;
-5. combines all verified report artifacts with the latest accepted batch snapshot
+5. combines all verified report artifacts with the latest accepted batch snapshot's
+   exclusive report frontier
    and applies the existing deterministic ranking functions and sort tie-breakers.
 
 Its acceptance test deep-compares the result with `CanaryService.listFeed` using
@@ -245,7 +250,7 @@ for a later batch attempt.
   chain continuity links full signed artifact digests.
 - Vote tests persist and round-trip `chainId` from verified write through signed
   batch and rebuild signature verification.
-- Cairo tests cover the exact three-argument `anchor_batch`, caller/sequence
+- Cairo tests cover the exact four-argument `anchor_batch`, caller/sequence/frontier
   checks, stored previous digest emission, state advance, and key views using
   Scarb 2.18.0 via `cd cairo && asdf exec scarb test` in this checkout.
 - Real-mode service tests exclude unanchored reports and unfinalized signals;

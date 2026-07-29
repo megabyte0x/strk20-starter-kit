@@ -76,13 +76,18 @@ function releasedArtifact(
   });
 }
 
-function reportEvent(artifact: ReleasedReportArtifact, blockNumber = 10) {
+function reportEvent(
+  artifact: ReleasedReportArtifact,
+  blockNumber = 10,
+  reportSequence = 0,
+) {
   const digest = sha256Hex(artifact);
   const [artifactSha256High, artifactSha256Low] = feltPairFromSha256Hex(digest);
   return {
     emitter: "0x0444",
     blockNumber,
     transactionHash: "0x1",
+    reportSequence: num.toHex(reportSequence),
     reportIdHash: num.toHex(hash.starknetKeccak(artifact.reportId)),
     artifactSha256High,
     artifactSha256Low,
@@ -128,14 +133,17 @@ function signedBatch(
   previous: SignedSignalBatchArtifact | null,
   overrides: Partial<Pick<SignalBatch, "votes" | "tipAggregates" | "generatedAt">> = {},
 ): SignedSignalBatchArtifact {
+  const votes = overrides.votes ?? [vote()];
+  const tipAggregates = overrides.tipAggregates ?? [
+    { postId: "post-1", tipBoost: 0, walletTipPoints: [], tipsOpen: true },
+  ];
   const batch = buildSignalBatch({
     sequence,
+    reportCount: tipAggregates.length,
     previousSignedArtifact: previous,
     generatedAt: `2026-07-28T13:0${sequence + 1}:00.000Z`,
-    votes: [vote()],
-    tipAggregates: [
-      { postId: "post-1", tipBoost: 0, walletTipPoints: [], tipsOpen: true },
-    ],
+    votes,
+    tipAggregates,
     ...overrides,
   });
   return {
@@ -155,6 +163,7 @@ function batchEvent(artifact: SignedSignalBatchArtifact, blockNumber = 10) {
     emitter: HELPER_ADDRESS,
     blockNumber,
     sequence: num.toHex(artifact.batch.sequence),
+    reportCount: num.toHex(artifact.batch.reportCount),
     artifactSha256High,
     artifactSha256Low,
     previousBatchSha256High,
@@ -329,7 +338,7 @@ test("rejects duplicate post IDs across distinct report publications", async () 
   await assert.rejects(
     rebuildVerifiedFeed({
       ...rebuildInput(first),
-      reportEvents: [reportEvent(first), reportEvent(second)],
+      reportEvents: [reportEvent(first, 10, 0), reportEvent(second, 10, 1)],
       fetchArtifactBytes: async (cid) => artifacts.get(cid) ?? new Uint8Array(),
     }),
     /DUPLICATE_POST_ID/,
@@ -365,7 +374,7 @@ test("uses only the latest verified snapshot and defaults only a provably newer 
   const posts = await rebuildVerifiedFeed({
     helperAddress: HELPER_ADDRESS,
     operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
-    reportEvents: [reportEvent(newerReport, 12), reportEvent(firstReport, 9)],
+    reportEvents: [reportEvent(newerReport, 12, 1), reportEvent(firstReport, 9, 0)],
     batchEvents: [batchEvent(latestBatch, 11), batchEvent(firstBatch, 10)],
     sort: "new",
     fetchArtifactBytes: async (cid) => artifacts.get(cid) ?? new Uint8Array(),
@@ -395,23 +404,107 @@ test("uses only the latest verified snapshot and defaults only a provably newer 
   ]);
 });
 
-test("rejects a latest snapshot missing an older or same-block report row", async () => {
+test("delayed POST persistence preserves service and rebuild parity outside a zero frontier", async () => {
   const report = releasedArtifact();
   const incomplete = signedBatch(0, null, { votes: [], tipAggregates: [] });
   const store = artifactStore(report, incomplete);
+  let rebuilt: Awaited<ReturnType<typeof rebuildVerifiedFeed>> = [];
 
   for (const [label, reportBlock] of [
     ["older report", 9],
     ["same-block report", 10],
   ] as const) {
-    await assert.rejects(rebuildVerifiedFeed({
+    const posts = await rebuildVerifiedFeed({
       ...rebuildInput(report),
       operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
       reportEvents: [reportEvent(report, reportBlock)],
       batchEvents: [batchEvent(incomplete, 10)],
       fetchArtifactBytes: async (cid) => store.get(cid) ?? new Uint8Array(),
       verifyWalletVote: async () => true,
-    }), /INCOMPLETE_LATEST_BATCH_SNAPSHOT/, label);
+    });
+    assert.deepEqual(posts.map(({ id, upvotes, downvotes, supportScore, tipsOpen }) => ({
+      id,
+      upvotes,
+      downvotes,
+      supportScore,
+      tipsOpen,
+    })), [{
+      id: "post-1",
+      upvotes: 0,
+      downvotes: 0,
+      supportScore: 0,
+      tipsOpen: true,
+    }], label);
+    rebuilt = posts;
+  }
+
+  const directory = await mkdtemp(path.join(os.tmpdir(), "canary-delayed-post-"));
+  try {
+    const organization: Organization = {
+      id: "org-1",
+      name: "Organization",
+      slug: "org",
+      encryptionPublicKey: "0x123",
+      rewardTokenAddress: "0x555",
+      rewardTokenSymbol: "TST",
+      minimumTip: "100",
+      active: true,
+      createdAt: "2026-07-28T00:00:00.000Z",
+    };
+    const repository = new FileRepository(path.join(directory, "state.json"), organization);
+    await repository.transaction((state) => {
+      state.posts.push({
+        id: report.postId,
+        reportId: report.reportId,
+        organizationId: report.organizationId,
+        publicPackage: report.publicPackage,
+        publicPackageCid: "unused",
+        publishedAt: report.publishedAt,
+        confirmationKind: report.confirmationKind,
+        payoutState: "open",
+        releaseArtifact: report,
+        releaseArtifactCid: cidV1FromSha256Hex(sha256Hex(report)),
+        releaseArtifactSha256: sha256Hex(report),
+        releaseArtifactReplication: "replicated",
+        anchorTransactionHash: "0x1",
+        anchorReportSequence: 0,
+        publicationStatus: "anchored",
+      });
+    });
+    const service = new CanaryService({
+      repository,
+      contentStore: {
+        async putEncryptedEnvelope() { return { cid: "unused" }; },
+        async putPublicArtifact() { return { cid: "unused" }; },
+      },
+      commitmentVerifier: {
+        async verify() { return { kind: "chain", status: "confirmed" }; },
+      },
+      reconciler: {
+        async reconcile() {
+          return { kind: "chain", transactionStatus: "confirmed", reconciled: true };
+        },
+      },
+      walletVoteVerifier: {
+        async verify() { return { kind: "chain", valid: true }; },
+      },
+      serverSecret: "test-secret-with-at-least-thirty-two-characters",
+      chainId: "SN_SEPOLIA",
+      commitmentConfig: {
+        chainId: "SN_SEPOLIA",
+        helperAddress: HELPER_ADDRESS,
+        tokenAddress: "0x555",
+        amount: "0x1",
+      },
+      availabilityConfig: { mode: "real", publicationHelperAddress: HELPER_ADDRESS },
+      publicationAnchorVerifier: {
+        async verifyReportPublished() { return { status: "accepted", reportSequence: 0 }; },
+      },
+      finalizedSignalReader: { async latest() { return incomplete; } },
+    });
+    assert.deepEqual(await service.listFeed("new"), rebuilt);
+  } finally {
+    await rm(directory, { recursive: true });
   }
 });
 
@@ -448,6 +541,104 @@ test("rejects malformed block provenance and reversed batch chronology", async (
     ...base,
     batchEvents: [batchEvent(genesis, 11), batchEvent(second, 10)],
   }), /BATCH_BLOCK_CHRONOLOGY/);
+});
+
+test("rejects report-sequence gaps, duplicates, and block rewinds", async () => {
+  const first = releasedArtifact();
+  const second = releasedArtifact({
+    postId: "post-2",
+    reportId: "report-2",
+    reportHash: "0xdef456",
+  });
+  const store = artifactStore(first, second);
+  const base = {
+    ...rebuildInput(first),
+    fetchArtifactBytes: async (cid: string) => store.get(cid) ?? new Uint8Array(),
+  };
+
+  await assert.rejects(rebuildVerifiedFeed({
+    ...base,
+    reportEvents: [reportEvent(first, 10, 1)],
+  }), /REPORT_SEQUENCE_GAP/);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...base,
+    reportEvents: [reportEvent(first, 10, 0), reportEvent(second, 10, 0)],
+  }), /DUPLICATE_REPORT_SEQUENCE/);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...base,
+    reportEvents: [reportEvent(first, 11, 0), reportEvent(second, 10, 1)],
+  }), /REPORT_BLOCK_CHRONOLOGY/);
+});
+
+test("rejects invalid batch frontiers and permits a same-block included report", async () => {
+  const first = releasedArtifact();
+  const second = releasedArtifact({ postId: "post-2", reportId: "report-2" });
+  const countOne = signedBatch(0, null);
+  let store = artifactStore(first, countOne);
+  const base = {
+    ...rebuildInput(first),
+    operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+    fetchArtifactBytes: async (cid: string) => store.get(cid) ?? new Uint8Array(),
+    verifyWalletVote: async () => true,
+  };
+
+  await assert.rejects(rebuildVerifiedFeed({
+    ...base,
+    batchEvents: [{ ...batchEvent(countOne), reportCount: "0x0" }],
+  }), /BATCH_ARTIFACT_REPORT_FRONTIER_MISMATCH/);
+
+  const rewind = signedBatch(1, countOne, { votes: [], tipAggregates: [] });
+  store = artifactStore(first, countOne, rewind);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...base,
+    batchEvents: [batchEvent(countOne), batchEvent(rewind, 11)],
+  }), /BATCH_REPORT_FRONTIER_REWIND/);
+
+  const countTwo = signedBatch(0, null, {
+    tipAggregates: [
+      { postId: "post-1", tipBoost: 0, walletTipPoints: [], tipsOpen: true },
+      { postId: "post-1", tipBoost: 0, walletTipPoints: [], tipsOpen: true },
+    ],
+  });
+  store = artifactStore(first, countTwo);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...base,
+    batchEvents: [batchEvent(countTwo)],
+  }), /BATCH_REPORT_FRONTIER_OUT_OF_RANGE/);
+
+  store = artifactStore(first, countOne);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...base,
+    reportEvents: [reportEvent(first, 11, 0)],
+    batchEvents: [batchEvent(countOne, 10)],
+  }), /BATCH_REPORT_FRONTIER_FROM_FUTURE/);
+
+  const sameBlock = await rebuildVerifiedFeed({
+    ...base,
+    reportEvents: [reportEvent(first, 10, 0)],
+    batchEvents: [batchEvent(countOne, 10)],
+  });
+  assert.equal(sameBlock[0].upvotes, 1);
+
+  const outsideVote = signedBatch(0, null, { votes: [vote()], tipAggregates: [] });
+  store = artifactStore(first, outsideVote);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...base,
+    batchEvents: [batchEvent(outsideVote)],
+  }), /VOTE_OUTSIDE_REPORT_FRONTIER/);
+
+  const outsideTip = signedBatch(0, null, {
+    votes: [],
+    tipAggregates: [
+      { postId: "post-2", tipBoost: 0, walletTipPoints: [], tipsOpen: true },
+    ],
+  });
+  store = artifactStore(first, second, outsideTip);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...base,
+    reportEvents: [reportEvent(first, 10, 0), reportEvent(second, 10, 1)],
+    batchEvents: [batchEvent(outsideTip, 10)],
+  }), /TIP_AGGREGATE_OUTSIDE_REPORT_FRONTIER/);
 });
 
 test("preserves service parity and code-unit tie-breaks at a valid same-block boundary", async () => {
@@ -504,7 +695,7 @@ test("preserves service parity and code-unit tie-breaks at a valid same-block bo
     };
     const repository = new FileRepository(path.join(directory, "state.json"), organization);
     await repository.transaction((state) => {
-      state.posts.push(...reports.map((artifact) => ({
+      state.posts.push(...reports.map((artifact, reportSequence) => ({
         id: artifact.postId,
         reportId: artifact.reportId,
         organizationId: artifact.organizationId,
@@ -518,6 +709,7 @@ test("preserves service parity and code-unit tie-breaks at a valid same-block bo
         releaseArtifactSha256: sha256Hex(artifact),
         releaseArtifactReplication: "replicated" as const,
         anchorTransactionHash: "0x1",
+        anchorReportSequence: reportSequence,
         publicationStatus: "anchored" as const,
       })));
       state.votes.push({
@@ -556,7 +748,7 @@ test("preserves service parity and code-unit tie-breaks at a valid same-block bo
       },
       availabilityConfig: { mode: "real", publicationHelperAddress: HELPER_ADDRESS },
       publicationAnchorVerifier: {
-        async verifyReportPublished() { return { status: "accepted" }; },
+        async verifyReportPublished() { return { status: "accepted", reportSequence: 0 }; },
       },
       finalizedSignalReader: { async latest() { return finalized; } },
     });
@@ -566,9 +758,9 @@ test("preserves service parity and code-unit tie-breaks at a valid same-block bo
         helperAddress: HELPER_ADDRESS,
         operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
         reportEvents: [
-          reportEvent(thirdReport),
-          reportEvent(firstReport),
-          reportEvent(secondReport),
+          reportEvent(thirdReport, 10, 2),
+          reportEvent(firstReport, 10, 0),
+          reportEvent(secondReport, 10, 1),
         ],
         batchEvents: [batchEvent(finalized)],
         sort,
@@ -670,10 +862,13 @@ test("rejects artifact and event previous-digest mismatches", async () => {
   const badBatchBody = {
     ...buildSignalBatch({
       sequence: 1,
+      reportCount: 1,
       previousSignedArtifact: genesis,
       generatedAt: "2026-07-28T13:02:00.000Z",
       votes: [vote()],
-      tipAggregates: [],
+      tipAggregates: [
+        { postId: "post-1", tipBoost: 0, walletTipPoints: [], tipsOpen: true },
+      ],
     }),
     previousBatchSha256: `0x${"1".repeat(64)}`,
   };
@@ -758,10 +953,16 @@ test("rejects unknown votes, duplicate normalized voters, and unknown tip rows",
     ],
   ];
   for (const [label, batch, expected] of cases) {
-    const store = artifactStore(report, batch);
+    const secondReport = releasedArtifact({ postId: "post-2", reportId: "report-2" });
+    const reports = label === "duplicate tip" ? [
+      reportEvent(report, 10, 0),
+      reportEvent(secondReport, 10, 1),
+    ] : [reportEvent(report)];
+    const store = artifactStore(report, secondReport, batch);
     await assert.rejects(rebuildVerifiedFeed({
       ...rebuildInput(report),
       operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+      reportEvents: reports,
       batchEvents: [batchEvent(batch)],
       fetchArtifactBytes: async (cid) => store.get(cid) ?? new Uint8Array(),
       verifyWalletVote: async () => true,
@@ -838,7 +1039,7 @@ test("paginates exact helper event streams and rejects malformed RPC pages", asy
             from_address: HELPER_ADDRESS,
             block_number: 12,
             transaction_hash: "0xabc",
-            keys: [reportSelector, reportValue.reportIdHash],
+            keys: [reportSelector, reportValue.reportSequence, reportValue.reportIdHash],
             data: [
               reportValue.artifactSha256High,
               reportValue.artifactSha256Low,
@@ -853,6 +1054,7 @@ test("paginates exact helper event streams and rejects malformed RPC pages", asy
           block_number: 11,
           keys: [batchSelector, num.toHex(batchValue.sequence)],
           data: [
+            batchValue.reportCount,
             batchValue.artifactSha256High,
             batchValue.artifactSha256Low,
             batchValue.previousBatchSha256High,
@@ -978,7 +1180,7 @@ test("writes only after exact RPC wallet verification succeeds", async () => {
               from_address: HELPER_ADDRESS,
               block_number: 10,
               transaction_hash: "0x1",
-              keys: [reportSelector, reportValue.reportIdHash],
+              keys: [reportSelector, reportValue.reportSequence, reportValue.reportIdHash],
               data: [
                 reportValue.artifactSha256High,
                 reportValue.artifactSha256Low,
@@ -992,6 +1194,7 @@ test("writes only after exact RPC wallet verification succeeds", async () => {
               block_number: 10,
               keys: [batchSelector, num.toHex(batchValue.sequence)],
               data: [
+                batchValue.reportCount,
                 batchValue.artifactSha256High,
                 batchValue.artifactSha256Low,
                 batchValue.previousBatchSha256High,

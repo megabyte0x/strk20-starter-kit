@@ -527,6 +527,9 @@ export class CanaryService {
           return post.id;
         }
         post.publicationStatus = publicationStatus;
+        if (verification?.status === "accepted") {
+          post.anchorReportSequence = verification.reportSequence;
+        }
         if (verification?.status === "failed") {
           post.publicationFailureKind = publicationFailureKind(verification);
         } else {
@@ -1003,11 +1006,34 @@ export class CanaryService {
     post: PostRecord,
     finalized: SignedSignalBatchArtifact | null,
   ): PublicPostDto {
-    const votes = finalized?.batch.votes.filter((vote) => vote.postId === post.id) ?? [];
+    const publicationStatus = post.publicationStatus ?? "pending";
+    let insideFrontier = false;
+    if (publicationStatus === "anchored") {
+      if (
+        post.anchorReportSequence === undefined ||
+        !Number.isSafeInteger(post.anchorReportSequence) ||
+        post.anchorReportSequence < 0
+      ) {
+        throw new Error("Anchored post report sequence is missing or invalid");
+      }
+      insideFrontier = finalized !== null &&
+        post.anchorReportSequence < finalized.batch.reportCount;
+      if (
+        insideFrontier &&
+        !finalized!.batch.tipAggregates.some((row) => row.postId === post.id)
+      ) {
+        throw new Error("Finalized signal batch is missing a report inside its frontier");
+      }
+    }
+    const votes = insideFrontier
+      ? finalized!.batch.votes.filter((vote) => vote.postId === post.id)
+      : [];
     const upvotes = votes.filter((vote) => vote.direction === "up").length;
     const downvotes = votes.filter((vote) => vote.direction === "down").length;
     const netVotes = upvotes - downvotes;
-    const aggregate = finalized?.batch.tipAggregates.find((row) => row.postId === post.id);
+    const aggregate = insideFrontier
+      ? finalized!.batch.tipAggregates.find((row) => row.postId === post.id)
+      : undefined;
     const tipBoost = aggregate?.tipBoost ?? 0;
     const supportScore = netVotes + tipBoost;
     const base = {
@@ -1024,7 +1050,6 @@ export class CanaryService {
       hotScore: redditHot(supportScore, post.publishedAt),
       tipsOpen: aggregate?.tipsOpen ?? true,
     };
-    const publicationStatus = post.publicationStatus ?? "pending";
     if (publicationStatus === "anchored") {
       if (!post.releaseArtifactCid || !post.anchorTransactionHash) {
         throw new Error("Anchored post verification evidence is missing");

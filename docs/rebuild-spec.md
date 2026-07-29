@@ -138,6 +138,7 @@ interface TipAggregate {
 
 interface SignalBatch {
   sequence: number;
+  reportCount: number;
   previousBatchSha256: string | null;
   generatedAt: string;
   votes: PublicVoteRecord[];
@@ -188,7 +189,8 @@ Every accepted event must include its RPC `block_number` as a nonnegative safe
 JSON integer. Missing, string-encoded, fractional, negative, or unsafe block
 numbers are invalid. Preserve this canonical block number unchanged on every
 `ReportPublished` and `BatchAnchored` event passed into the pure rebuild; the
-finalized-snapshot boundary depends on that provenance.
+report and batch chronology checks depend on that provenance; snapshot membership
+is bound by report sequence and the exclusive report-count frontier.
 
 The event selectors are:
 
@@ -203,12 +205,13 @@ lengths and positions:
 
 ```text
 ReportPublished
-  keys = [ReportPublished selector, report_id_hash]
+  keys = [ReportPublished selector, report_sequence, report_id_hash]
   data = [artifact_sha256_high, artifact_sha256_low, author_public_key_hash]
 
 BatchAnchored
   keys = [BatchAnchored selector, sequence]
   data = [
+    report_count,
     batch_sha256_high,
     batch_sha256_low,
     previous_batch_sha256_high,
@@ -216,8 +219,9 @@ BatchAnchored
   ]
 ```
 
-Report digest limbs are u128. Batch sequence is u64, and all four batch digest
-limbs are u128. Reconstruct each SHA-256 with the padded big-endian rule above.
+Report sequence and batch report count are u64; the report sequence is the
+immutable zero-based index assigned by the helper. Report digest limbs are u128.
+Batch sequence is u64, and all four batch digest limbs are u128. Reconstruct each SHA-256 with the padded big-endian rule above.
 Reject malformed pages, events from another emitter, wrong selectors, extra or
 missing fields, out-of-range values, duplicate batch sequences, sequence gaps,
 or noncanonical batch event numbers.
@@ -248,7 +252,9 @@ publication sets that value before its external token approval; a reverted
 transaction rolls the state change back atomically. A later successful call for
 the same hash is rejected by the helper.
 
-Independently, a rebuild must normalize the entire `ReportPublished` set and
+Independently, a rebuild must normalize the entire `ReportPublished` set, require
+one contiguous zero-based report-sequence history with nondecreasing block
+numbers (same-block reports are valid), and
 reject every repeated `report_id_hash` with
 `DUPLICATE_REPORT_PUBLICATION` before fetching any report artifact. This also
 covers two different raw report IDs whose `starknetKeccak` values collide. A
@@ -314,6 +320,11 @@ one history beginning at sequence zero with no duplicates, gaps, or rewrites.
 The preserved block numbers must be nondecreasing in sequence order; a later
 batch sequence in an earlier block is invalid. Multiple batch anchors in one
 block are allowed.
+The event `report_count` is an exclusive report frontier. It must equal the
+signed artifact's `batch.reportCount`, never decrease, never exceed the number
+of known reports, and never include a report emitted in a later block. A report
+and batch in the same block are valid because their exact ordering is bound by
+the sequence/count frontier rather than inferred from block position.
 For sequence `i`, the event's artifact digest identifies the complete
 `SignedSignalBatchArtifact`, including its attestation—not merely its `batch`
 member.
@@ -406,20 +417,19 @@ rebuild.
 The accepted report set and finalized signal snapshot have separate timing:
 
 - Include every report whose artifact passed a unique canonical
-  `ReportPublished` event, even if it is newer than the latest batch.
+  `ReportPublished` event, regardless of the latest batch frontier.
 - Verify the complete signed-batch chain and all of its wallet votes.
 - Use only the latest fully verified batch's `votes` and `tipAggregates` for
   displayed signals. Historical snapshots do not accumulate.
-- The latest batch is a full snapshot. Its `tipAggregates` must contain one row
-  for every accepted report whose `ReportPublished.block_number` is
-  less than or equal to the latest `BatchAnchored.block_number`. A missing row
-  makes the rebuild incomplete and invalid.
-- Only a report with `ReportPublished.block_number` strictly greater than the
-  latest batch block may be absent from that snapshot. For such a provably
-  newer report, use `upvotes = 0`, `downvotes = 0`, `netVotes = 0`,
-  `tipBoost = 0`, `supportScore = 0`, and `tipsOpen = true`. The RPC event shape
-  does not prove ordering within one block, so a same-block report must have a
-  row or the rebuild fails closed.
+- The latest batch is a full snapshot through its exclusive `reportCount`.
+  Every report with `report_sequence < reportCount` must have exactly one
+  `tipAggregates` row; all votes and aggregate rows must refer only to reports
+  inside that frontier. Missing or outside-frontier rows invalidate the rebuild.
+- Every report with `report_sequence >= reportCount` is outside the finalized
+  snapshot, independent of block position. Use `upvotes = 0`, `downvotes = 0`,
+  `netVotes = 0`, `tipBoost = 0`, `supportScore = 0`, and `tipsOpen = true`.
+  This preserves deterministic service/rebuild parity when the chain event is
+  visible before delayed local POST persistence.
 - With no accepted batch history, every report has zero votes, zero boost, and
   open tips because there is no finalized snapshot boundary.
 - Ignore later Canary repository writes or API state; they are not rebuild
