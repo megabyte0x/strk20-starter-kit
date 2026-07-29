@@ -273,6 +273,37 @@ test("an ambiguous wallet failure without a transaction hash blocks resubmission
   assert.equal(walletCalls, 1);
 });
 
+test("an unrecognized no-hash wallet error blocks every future wallet request", async () => {
+  const retry = await createPublicationRetry({
+    reportId: "report-1",
+    organizationId: "org-1",
+    reportHash: "0x123",
+    authorPublicKey: "0x456",
+    releaseSignature: { r: "0x1", s: "0x2" },
+    confirmationKind: "chain",
+    publicPackage: { title: "Released", summary: "Summary", body: "Body", evidence: [] },
+  });
+  let walletCalls = 0;
+  const first = await executePublicationRetry(retry, {
+    anchor: async () => {
+      walletCalls += 1;
+      throw Object.assign(new Error("new wallet failure"), {
+        code: "SOME_NEW_WALLET_ERROR",
+      });
+    },
+    publish: async () => { throw new Error("must not publish without a hash"); },
+  });
+  assert.equal(first.ok, false);
+  assert.equal(first.retry.blockedReason, "unknown_submission");
+
+  const second = await executePublicationRetry(first.retry, {
+    anchor: async () => { walletCalls += 1; return "0xmust-not-run"; },
+    publish: async () => ({ publicationStatus: "anchored" as const }),
+  });
+  assert.equal(second.ok, false);
+  assert.equal(walletCalls, 1);
+});
+
 test("a known preflight failure may retry after wallet configuration is corrected", async () => {
   const retry = await createPublicationRetry({
     reportId: "report-1",

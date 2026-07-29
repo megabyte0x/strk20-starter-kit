@@ -349,12 +349,7 @@ test("a failed publication may resubmit only the same artifact with a different 
       async verifyReportPublished(input) {
         transactions.push(input.transactionHash);
         return input.transactionHash === "0xf1"
-          ? {
-              status: "failed",
-              failureKind: "retryable",
-              code: "TRANSACTION_REVERTED",
-              reason: "Publication transaction reverted",
-            }
+          ? { status: "failed", reason: "TRANSACTION_REVERTED" }
           : { status: "accepted" };
       },
     },
@@ -392,17 +387,13 @@ test("accepted noncanonical publication failures are terminal while reverted fai
         if (input.transactionHash === "0xf1") {
           return {
             status: "failed",
-            failureKind: "retryable",
-            code: "TRANSACTION_REVERTED",
-            reason: "Publication transaction reverted",
+            reason: "TRANSACTION_REVERTED",
           } as const;
         }
         if (input.transactionHash === "0xf2") {
           return {
             status: "failed",
-            failureKind: "terminal",
-            code: "REPORT_PUBLISHED_EVENT_MISMATCH",
-            reason: "Accepted receipt does not contain one canonical publication event",
+            reason: "REPORT_PUBLISHED_EVENT_MISMATCH",
           } as const;
         }
         return { status: "accepted" } as const;

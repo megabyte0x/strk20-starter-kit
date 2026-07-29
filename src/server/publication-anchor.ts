@@ -1,9 +1,7 @@
 import { hash, num } from "starknet";
 import { feltPairFromSha256Hex } from "@/domain/cid";
 import type {
-  PublicationAnchorFailureCode,
   PublicationAnchorVerificationInput,
-  PublicationAnchorVerification,
   PublicationAnchorVerifier,
 } from "./ports";
 
@@ -52,11 +50,9 @@ function exactFeltArray(value: unknown, length: number): string[] | null {
 }
 
 function failed(
-  failureKind: "retryable" | "terminal",
-  code: PublicationAnchorFailureCode,
   reason: string,
-): PublicationAnchorVerification {
-  return { status: "failed", failureKind, code, reason };
+): { status: "failed"; reason: string } {
+  return { status: "failed", reason };
 }
 
 export class StarknetPublicationAnchorVerifier implements PublicationAnchorVerifier {
@@ -68,7 +64,7 @@ export class StarknetPublicationAnchorVerifier implements PublicationAnchorVerif
       receiptValue = await this.receiptSource.getTransactionReceipt(input.transactionHash);
     } catch (error) {
       if (pendingReceiptError(error)) {
-        return { status: "pending" as const, reason: "Publication receipt is not yet available" };
+        return { status: "pending" as const, reason: "RECEIPT_NOT_AVAILABLE" };
       }
       throw error;
     }
@@ -76,7 +72,7 @@ export class StarknetPublicationAnchorVerifier implements PublicationAnchorVerif
     const wrapper = object(receiptValue);
     const receipt = object(wrapper?.value) ?? wrapper;
     if (!receipt) {
-      return { status: "pending" as const, reason: "Publication receipt is not yet available" };
+      return { status: "pending" as const, reason: "RECEIPT_NOT_AVAILABLE" };
     }
 
     const requestedHash = normalizedFelt(input.transactionHash);
@@ -85,9 +81,7 @@ export class StarknetPublicationAnchorVerifier implements PublicationAnchorVerif
       const receiptHash = normalizedFelt(receiptHashValue);
       if (!receiptHash || !requestedHash || receiptHash !== requestedHash) {
         return failed(
-          "terminal",
           "RECEIPT_TRANSACTION_MISMATCH",
-          "Receipt transaction hash does not match the publication transaction",
         );
       }
     }
@@ -100,25 +94,15 @@ export class StarknetPublicationAnchorVerifier implements PublicationAnchorVerif
       execution === "REJECTED"
     ) {
       return execution === "REVERTED"
-        ? failed(
-            "retryable",
-            "TRANSACTION_REVERTED",
-            "Publication transaction reverted",
-          )
-        : failed(
-            "retryable",
-            "TRANSACTION_REJECTED",
-            "Publication transaction was rejected",
-          );
+        ? failed("TRANSACTION_REVERTED")
+        : failed("TRANSACTION_REJECTED");
     }
     if (!finality || !ACCEPTED_FINALITY.has(finality)) {
-      return { status: "pending" as const, reason: "Publication transaction is not accepted" };
+      return { status: "pending" as const, reason: "TRANSACTION_NOT_ACCEPTED" };
     }
     if (execution !== "SUCCEEDED") {
       return failed(
-        "terminal",
         "MALFORMED_ACCEPTED_RECEIPT",
-        "Accepted publication receipt is malformed",
       );
     }
 
@@ -153,9 +137,7 @@ export class StarknetPublicationAnchorVerifier implements PublicationAnchorVerif
 
     if (matching.length !== 1) {
       return failed(
-        "terminal",
         "REPORT_PUBLISHED_EVENT_MISMATCH",
-        "Accepted receipt must contain exactly one matching ReportPublished event",
       );
     }
     return { status: "accepted" as const };
@@ -165,9 +147,7 @@ export class StarknetPublicationAnchorVerifier implements PublicationAnchorVerif
 export class DemoPublicationAnchorVerifier implements PublicationAnchorVerifier {
   async verifyReportPublished() {
     return failed(
-      "terminal",
       "DEMO_LOCAL_ONLY",
-      "Demo publications are local and are not chain-verified",
     );
   }
 }

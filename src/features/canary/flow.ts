@@ -33,6 +33,15 @@ const defaultPublicationSources: PublicationSources = {
   sha256Canonical: sha256CanonicalJson,
 };
 
+const KNOWN_NOT_SUBMITTED_ERROR_CODES = new Set([
+  "known_not_submitted",
+  "rejected",
+  "screening_declined",
+  "insufficient_private_balance",
+  "proof_failed",
+  "submission_failed",
+]);
+
 export async function createPublicationRetry(
   input: {
     reportId: string;
@@ -125,9 +134,9 @@ export async function executePublicationRetry<T>(
             ? markPublicationAnchorFailed(retry)
             : transactionHash
               ? { ...retry, pendingTransactionHash: transactionHash }
-              : errorCode === "submission_unknown" || !errorCode
-                ? { ...retry, blockedReason: "unknown_submission" }
-                : retry,
+              : errorCode && KNOWN_NOT_SUBMITTED_ERROR_CODES.has(errorCode)
+                ? retry
+                : { ...retry, blockedReason: "unknown_submission" },
           error,
         };
       }

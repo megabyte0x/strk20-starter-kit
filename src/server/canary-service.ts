@@ -38,7 +38,6 @@ import type {
   ContentStore,
   ChainCommitmentVerifier,
   FinalizedSignalReader,
-  PublicationAnchorVerification,
   PublicationAnchorVerifier,
   Strk20Reconciler,
   WalletVoteVerifier,
@@ -102,13 +101,16 @@ function duplicatePublication(): DomainError {
   );
 }
 
+type PublicationAnchorVerification = Awaited<
+  ReturnType<PublicationAnchorVerifier["verifyReportPublished"]>
+>;
+
 function publicationFailureKind(
   verification: PublicationAnchorVerification,
 ): "retryable" | "terminal" | undefined {
   if (verification.status !== "failed") return undefined;
-  return verification.failureKind === "retryable" &&
-    (verification.code === "TRANSACTION_REVERTED" ||
-      verification.code === "TRANSACTION_REJECTED")
+  return verification.reason === "TRANSACTION_REVERTED" ||
+    verification.reason === "TRANSACTION_REJECTED"
     ? "retryable"
     : "terminal";
 }
