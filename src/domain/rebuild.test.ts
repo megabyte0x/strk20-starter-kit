@@ -384,21 +384,45 @@ test("uses only the latest verified snapshot and verifies every historical vote"
   ]);
 });
 
-test("deep-equals CanaryService at the accepted anchor and finalized batch boundary", async () => {
-  const firstReport = releasedArtifact();
-  const newerReport = releasedArtifact({
-    postId: "post-2",
+test("uses exact code-unit ID tie-breaks in rebuild and CanaryService Hot/New feeds", async () => {
+  const firstReport = releasedArtifact({
+    postId: "post_A",
+  });
+  const secondReport = releasedArtifact({
+    postId: "post-1",
     reportId: "report-2",
     reportHash: "0xdef456",
-    publishedAt: "2026-07-28T13:05:00.000Z",
+  });
+  const thirdReport = releasedArtifact({
+    postId: "post-a",
+    reportId: "report-3",
+    reportHash: "0x987654",
   });
   const finalized = signedBatch(0, null, {
-    votes: [vote()],
-    tipAggregates: [
-      { postId: "post-1", tipBoost: 1.25, walletTipPoints: [1], tipsOpen: false },
+    votes: [
+      vote({ postId: "post_A", intentId: "tie-uppercase", walletAddress: "0x1" }),
+      vote({
+        postId: "post-1",
+        intentId: "tie-punctuation",
+        walletAddress: "0x2",
+        signature: ["0x21", "0x22"],
+      }),
+      vote({
+        postId: "post-a",
+        intentId: "tie-lowercase",
+        walletAddress: "0x3",
+        signature: ["0x31", "0x32"],
+      }),
     ],
+    tipAggregates: ["post_A", "post-1", "post-a"].map((postId) => ({
+      postId,
+      tipBoost: 1.25,
+      walletTipPoints: [1],
+      tipsOpen: false,
+    })),
   });
-  const store = artifactStore(firstReport, newerReport, finalized);
+  const reports = [firstReport, secondReport, thirdReport];
+  const store = artifactStore(...reports, finalized);
   const directory = await mkdtemp(path.join(os.tmpdir(), "canary-rebuild-"));
   try {
     const organization: Organization = {
@@ -414,7 +438,7 @@ test("deep-equals CanaryService at the accepted anchor and finalized batch bound
     };
     const repository = new FileRepository(path.join(directory, "state.json"), organization);
     await repository.transaction((state) => {
-      state.posts.push(...[firstReport, newerReport].map((artifact) => ({
+      state.posts.push(...reports.map((artifact) => ({
         id: artifact.postId,
         reportId: artifact.reportId,
         organizationId: artifact.organizationId,
@@ -430,7 +454,7 @@ test("deep-equals CanaryService at the accepted anchor and finalized batch bound
         publicationStatus: "anchored" as const,
       })));
       state.votes.push({
-        postId: "post-2",
+        postId: "post-a",
         walletId: "newer-repository-vote",
         direction: "up",
         intentHash: "ignored",
@@ -469,17 +493,37 @@ test("deep-equals CanaryService at the accepted anchor and finalized batch bound
       },
       finalizedSignalReader: { async latest() { return finalized; } },
     });
+    const expectedIds = ["post-1", "post-a", "post_A"];
     for (const sort of ["hot", "new"] as const) {
       const rebuilt = await rebuildVerifiedFeed({
         helperAddress: HELPER_ADDRESS,
         operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
-        reportEvents: [reportEvent(newerReport), reportEvent(firstReport)],
+        reportEvents: [
+          reportEvent(thirdReport),
+          reportEvent(firstReport),
+          reportEvent(secondReport),
+        ],
         batchEvents: [batchEvent(finalized)],
         sort,
         fetchArtifactBytes: async (cid) => store.get(cid) ?? new Uint8Array(),
         verifyWalletVote: async () => true,
       });
-      assert.deepEqual(rebuilt, await service.listFeed(sort));
+      const served = await service.listFeed(sort);
+      assert.deepEqual(rebuilt.map((post) => post.id), expectedIds);
+      assert.deepEqual(served.map((post) => post.id), expectedIds);
+      assert.deepEqual(rebuilt.map((post) => [
+        post.id,
+        post.upvotes,
+        post.downvotes,
+        post.netVotes,
+        post.supportScore,
+        post.tipsOpen,
+      ]), [
+        ["post-1", 1, 0, 1, 2.25, false],
+        ["post-a", 1, 0, 1, 2.25, false],
+        ["post_A", 1, 0, 1, 2.25, false],
+      ]);
+      assert.deepEqual(rebuilt, served);
     }
   } finally {
     await rm(directory, { recursive: true });

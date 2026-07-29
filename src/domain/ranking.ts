@@ -2,6 +2,10 @@ import type { TipRecord, VoteRecord } from "./types";
 
 const REDDIT_EPOCH_SECONDS = 1_134_028_003;
 
+export function compareCodeUnits(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 export function walletTipPoints(walletTips: bigint, minimumTip: bigint): number {
   if (minimumTip <= 0n) {
     throw new Error("minimumTip must be positive");

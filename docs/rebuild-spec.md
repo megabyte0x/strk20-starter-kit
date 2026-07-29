@@ -433,14 +433,19 @@ the following `Number(...)` conversion are part of the formula.
 
 Sorting is deterministic:
 
-- New: `right.publishedAt.localeCompare(left.publishedAt)`, then
-  `left.id.localeCompare(right.id)`.
+- Define `compareCodeUnits(left, right)` as
+  `left < right ? -1 : left > right ? 1 : 0`. ECMAScript string relational
+  comparison is lexicographic over UTF-16 code units and does not use a host
+  locale.
+- New: `compareCodeUnits(right.publishedAt, left.publishedAt)`, then
+  `compareCodeUnits(left.id, right.id)`.
 - Hot: `right.hotScore - left.hotScore`, then
-  `right.publishedAt.localeCompare(left.publishedAt)`, then
-  `left.id.localeCompare(right.id)`.
+  `compareCodeUnits(right.publishedAt, left.publishedAt)`, then
+  `compareCodeUnits(left.id, right.id)`.
 
-Every `localeCompare` call uses the ECMAScript method with no `locales` or
-`options` arguments, matching the accepted implementation.
+This feed-ordering rule is separate from the versioned canonical artifact
+encoder described above; rebuilding does not change existing artifact bytes or
+digests.
 
 Each output entry has exactly the canonical rebuild projection:
 
@@ -469,7 +474,7 @@ part of the event-and-artifact rebuild boundary.
 
 The verifier returns no partial feed and writes no output when any invariant
 fails, including malformed RPC pagination or event shapes, a wrong emitter,
-duplicate report hash, malformed numeric encoding, missing IPFS bytes, raw
+duplicate `report_id_hash`, malformed numeric encoding, missing IPFS bytes, raw
 digest mismatch, noncanonical JSON bytes, invalid artifact shape, substituted
 report or author identity, duplicate post identity, batch gap or rewrite,
 pointer mismatch, invalid operator attestation, unknown vote or tip post,

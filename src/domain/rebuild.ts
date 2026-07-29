@@ -11,7 +11,7 @@ import {
   walletVoteTypedData,
 } from "./canonical";
 import { cidV1FromSha256Hex } from "./cid";
-import { redditHot } from "./ranking";
+import { compareCodeUnits, redditHot } from "./ranking";
 import { hash } from "starknet";
 import type {
   PublicPostDto,
@@ -405,9 +405,10 @@ export async function rebuildVerifiedFeed(
     };
   });
   posts.sort((left, right) => input.sort === "new"
-    ? right.publishedAt.localeCompare(left.publishedAt) || left.id.localeCompare(right.id)
+    ? compareCodeUnits(right.publishedAt, left.publishedAt) ||
+      compareCodeUnits(left.id, right.id)
     : right.hotScore - left.hotScore ||
-      right.publishedAt.localeCompare(left.publishedAt) ||
-      left.id.localeCompare(right.id));
+      compareCodeUnits(right.publishedAt, left.publishedAt) ||
+      compareCodeUnits(left.id, right.id));
   return posts;
 }

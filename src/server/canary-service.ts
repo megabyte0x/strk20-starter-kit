@@ -15,7 +15,7 @@ import {
 import { validateReleasedReportArtifact } from "@/domain/availability";
 import { cidV1FromSha256Hex } from "@/domain/cid";
 import { conflict, DomainError, notFound } from "@/domain/errors";
-import { rankPost, redditHot } from "@/domain/ranking";
+import { compareCodeUnits, rankPost, redditHot } from "@/domain/ranking";
 import { verifyStarkSignature } from "@/domain/signatures";
 import { hash, num } from "starknet";
 import type {
@@ -518,12 +518,13 @@ export class CanaryService {
         : this.toFinalizedPublicPost(post, finalized));
     return posts.sort((left, right) => {
       if (sort === "new") {
-        return right.publishedAt.localeCompare(left.publishedAt) || left.id.localeCompare(right.id);
+        return compareCodeUnits(right.publishedAt, left.publishedAt) ||
+          compareCodeUnits(left.id, right.id);
       }
       return (
         right.hotScore - left.hotScore ||
-        right.publishedAt.localeCompare(left.publishedAt) ||
-        left.id.localeCompare(right.id)
+        compareCodeUnits(right.publishedAt, left.publishedAt) ||
+        compareCodeUnits(left.id, right.id)
       );
     });
   }
