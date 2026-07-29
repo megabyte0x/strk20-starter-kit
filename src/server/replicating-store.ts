@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   isReleasedReportArtifactStructure,
@@ -33,6 +33,27 @@ const CANONICAL_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const REQUIRED_LEDGER_FIELDS = ["state", "attempts", "updatedAt", "cid"] as const;
 const ALLOWED_LEDGER_FIELDS = [...REQUIRED_LEDGER_FIELDS, "lastError"] as const;
 const PROCESS_LEDGER_QUEUES = new Map<string, Promise<void>>();
+const LOCK_VERSION = "canary-replication-ledger-lock-v1" as const;
+
+interface ReplicationLedgerLockOptions {
+  timeoutMs: number;
+  pollMs: number;
+  staleMs: number;
+}
+
+interface ReplicationLedgerLockOwner {
+  version: typeof LOCK_VERSION;
+  ownerId: string;
+  pid: number;
+  target: string;
+  acquiredAt: string;
+}
+
+const DEFAULT_LOCK_OPTIONS: ReplicationLedgerLockOptions = {
+  timeoutMs: 10_000,
+  pollMs: 25,
+  staleMs: 30_000,
+};
 
 function serializedLedgerOperation<T>(
   ledgerPath: string,
@@ -156,19 +177,70 @@ function safeErrorMessage(error: unknown): string {
   return (message || "unknown replication error").slice(0, 4_096);
 }
 
+function processIsRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function lockOwner(value: unknown): ReplicationLedgerLockOwner | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const candidate = value as Record<string, unknown>;
+  const fields = ["version", "ownerId", "pid", "target", "acquiredAt"];
+  if (
+    Reflect.ownKeys(candidate).length !== fields.length ||
+    !fields.every((field) => Object.hasOwn(candidate, field)) ||
+    candidate.version !== LOCK_VERSION ||
+    typeof candidate.ownerId !== "string" ||
+    candidate.ownerId.length === 0 ||
+    typeof candidate.pid !== "number" ||
+    !Number.isSafeInteger(candidate.pid) ||
+    candidate.pid <= 0 ||
+    typeof candidate.target !== "string" ||
+    typeof candidate.acquiredAt !== "string" ||
+    !CANONICAL_TIMESTAMP.test(candidate.acquiredAt) ||
+    !Number.isFinite(Date.parse(candidate.acquiredAt))
+  ) {
+    return null;
+  }
+  return candidate as unknown as ReplicationLedgerLockOwner;
+}
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
 export class ReplicatingContentStore implements ContentStore {
   private readonly local: LocalContentAddressedStore;
   private readonly rootDirectory: string;
   private readonly ledgerPath: string;
+  private readonly lockDirectory: string;
+  private readonly lockOptions: ReplicationLedgerLockOptions;
 
   constructor(
     rootDirectory: string,
     private readonly target: ReplicationTarget,
     private readonly now: () => Date = () => new Date(),
+    lockOptions: Partial<ReplicationLedgerLockOptions> = {},
   ) {
     this.rootDirectory = path.normalize(path.resolve(rootDirectory));
     this.local = new LocalContentAddressedStore(this.rootDirectory);
     this.ledgerPath = path.join(this.rootDirectory, "replication.json");
+    this.lockDirectory = `${this.ledgerPath}.lock`;
+    this.lockOptions = { ...DEFAULT_LOCK_OPTIONS, ...lockOptions };
+    if (
+      !Number.isFinite(this.lockOptions.timeoutMs) ||
+      this.lockOptions.timeoutMs < 0 ||
+      !Number.isFinite(this.lockOptions.pollMs) ||
+      this.lockOptions.pollMs <= 0 ||
+      !Number.isFinite(this.lockOptions.staleMs) ||
+      this.lockOptions.staleMs < 0
+    ) {
+      throw new Error("Invalid replication ledger lock options");
+    }
   }
 
   putEncryptedEnvelope(envelope: CiphertextEnvelope): Promise<{ cid: string }> {
@@ -192,76 +264,193 @@ export class ReplicatingContentStore implements ContentStore {
       throw new Error(`Local artifact canonical bytes mismatch for ${digest}`);
     }
 
-    const replication = await this.serialized(async () => {
-      const ledger = await this.readLedger();
-      if (ledger[digest]?.state === "replicated") return "replicated" as const;
-      return this.attemptReplication(ledger, digest, cid, storedBytes);
-    });
+    const replication = await this.attemptReplication(digest, cid, storedBytes);
     return { cid, replication };
   }
 
   async retryPending(): Promise<void> {
-    await this.serialized(async () => {
-      const ledger = await this.readLedger();
-      const retryable = Object.entries(ledger).filter(
-        ([, entry]) => entry.state === "pending" || entry.state === "failed",
-      );
+    const ledger = await this.readLedger();
+    const retryable = Object.entries(ledger).filter(
+      ([, entry]) => entry.state === "pending" || entry.state === "failed",
+    );
+    const jobs = await Promise.all(
+      retryable.map(async ([digest, entry]) => ({
+        digest,
+        cid: entry.cid,
+        bytes: await this.readLocalArtifact(digest, entry.cid),
+      })),
+    );
+    for (const job of jobs) {
+      await this.attemptReplication(job.digest, job.cid, job.bytes);
+    }
+  }
 
-      const jobs = await Promise.all(
-        retryable.map(async ([digest, entry]) => ({
-          digest,
-          cid: entry.cid,
-          bytes: await this.readLocalArtifact(digest, entry.cid),
-        })),
-      );
-
-      for (const job of jobs) {
-        await this.attemptReplication(ledger, job.digest, job.cid, job.bytes);
+  private ledgerMutation<T>(operation: (ledger: ReplicationLedger) => Promise<T>): Promise<T> {
+    return serializedLedgerOperation(this.ledgerPath, async () => {
+      const release = await this.acquireLedgerLock();
+      try {
+        return await operation(await this.readLedger());
+      } finally {
+        await release();
       }
     });
   }
 
-  private serialized<T>(operation: () => Promise<T>): Promise<T> {
-    return serializedLedgerOperation(this.ledgerPath, operation);
-  }
-
   private async attemptReplication(
-    ledger: ReplicationLedger,
     digest: string,
     cid: string,
     bytes: Uint8Array,
   ): Promise<"replicated" | "failed"> {
-    const attempts = (ledger[digest]?.attempts ?? 0) + 1;
-    ledger[digest] = {
-      state: "pending",
-      attempts,
-      updatedAt: this.timestamp(),
-      cid,
-    };
-    await this.writeLedger(ledger);
+    const attempts = await this.ledgerMutation(async (ledger) => {
+      if (ledger[digest]?.state === "replicated") return null;
+      const nextAttempts = (ledger[digest]?.attempts ?? 0) + 1;
+      ledger[digest] = {
+        state: "pending",
+        attempts: nextAttempts,
+        updatedAt: this.timestamp(),
+        cid,
+      };
+      await this.writeLedger(ledger);
+      return nextAttempts;
+    });
+    if (attempts === null) return "replicated";
 
+    let outcome: { state: "replicated" } | { state: "failed"; lastError: string };
     try {
       const result = await this.target.putBytes(Uint8Array.from(bytes));
       if (result.cid !== cid) {
         throw new Error(`Replication CID mismatch: expected ${cid}, received ${result.cid}`);
       }
-      ledger[digest] = {
-        state: "replicated",
-        attempts,
-        updatedAt: this.timestamp(),
-        cid,
-      };
+      outcome = { state: "replicated" };
     } catch (error) {
-      ledger[digest] = {
-        state: "failed",
-        attempts,
-        lastError: safeErrorMessage(error),
-        updatedAt: this.timestamp(),
-        cid,
-      };
+      outcome = { state: "failed", lastError: safeErrorMessage(error) };
     }
-    await this.writeLedger(ledger);
-    return ledger[digest].state === "replicated" ? "replicated" : "failed";
+    return this.ledgerMutation(async (ledger) => {
+      const current = ledger[digest];
+      if (!current || current.cid !== cid) {
+        throw new Error(`Replication ledger lost the active artifact ${digest}`);
+      }
+      if (current.state === "replicated") return "replicated" as const;
+      const finalAttempts = Math.max(attempts, current.attempts);
+      ledger[digest] = outcome.state === "replicated"
+        ? {
+            state: "replicated",
+            attempts: finalAttempts,
+            updatedAt: this.timestamp(),
+            cid,
+          }
+        : {
+            state: "failed",
+            attempts: finalAttempts,
+            lastError: outcome.lastError,
+            updatedAt: this.timestamp(),
+            cid,
+          };
+      await this.writeLedger(ledger);
+      return outcome.state;
+    });
+  }
+
+  private async acquireLedgerLock(): Promise<() => Promise<void>> {
+    const owner: ReplicationLedgerLockOwner = {
+      version: LOCK_VERSION,
+      ownerId: randomUUID(),
+      pid: process.pid,
+      target: this.ledgerPath,
+      acquiredAt: new Date().toISOString(),
+    };
+    const ownerPath = path.join(this.lockDirectory, "owner.json");
+    const deadline = Date.now() + this.lockOptions.timeoutMs;
+    for (;;) {
+      try {
+        await mkdir(this.lockDirectory);
+        try {
+          await writeFile(ownerPath, JSON.stringify(owner), { encoding: "utf8", flag: "wx" });
+        } catch (error) {
+          await rm(this.lockDirectory, { recursive: true, force: true }).catch(() => undefined);
+          throw error;
+        }
+        return async () => {
+          let current: ReplicationLedgerLockOwner | null = null;
+          try {
+            current = lockOwner(JSON.parse(await readFile(ownerPath, "utf8")) as unknown);
+          } catch {
+            // Ownership validation below fails closed.
+          }
+          if (
+            current?.ownerId !== owner.ownerId ||
+            current.target !== this.ledgerPath ||
+            current.pid !== process.pid
+          ) {
+            throw new Error("Replication ledger lock ownership changed before release");
+          }
+          await rm(this.lockDirectory, { recursive: true });
+        };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+
+      if (await this.reclaimStaleLock()) continue;
+      if (Date.now() >= deadline) {
+        throw new Error("Replication ledger lock timed out");
+      }
+      await delay(Math.min(this.lockOptions.pollMs, Math.max(1, deadline - Date.now())));
+    }
+  }
+
+  private async reclaimStaleLock(): Promise<boolean> {
+    let observedRaw: string | undefined;
+    let observedOwner: ReplicationLedgerLockOwner | null = null;
+    let ageMilliseconds: number;
+    try {
+      const lockStats = await stat(this.lockDirectory);
+      ageMilliseconds = Date.now() - lockStats.mtimeMs;
+      try {
+        observedRaw = await readFile(path.join(this.lockDirectory, "owner.json"), "utf8");
+        observedOwner = lockOwner(JSON.parse(observedRaw) as unknown);
+        if (observedOwner) {
+          ageMilliseconds = Date.now() - Date.parse(observedOwner.acquiredAt);
+        }
+      } catch {
+        observedOwner = null;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+      throw error;
+    }
+    if (ageMilliseconds <= this.lockOptions.staleMs) return false;
+    if (
+      observedOwner &&
+      (observedOwner.target !== this.ledgerPath || processIsRunning(observedOwner.pid))
+    ) {
+      return false;
+    }
+
+    const quarantine = `${this.lockDirectory}.${process.pid}.${randomUUID()}.stale`;
+    try {
+      await rename(this.lockDirectory, quarantine);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+      throw error;
+    }
+    try {
+      if (observedRaw !== undefined) {
+        const movedRaw = await readFile(path.join(quarantine, "owner.json"), "utf8");
+        if (movedRaw !== observedRaw) {
+          throw new Error("Replication ledger lock changed during stale takeover");
+        }
+      }
+      await rm(quarantine, { recursive: true });
+      return true;
+    } catch (error) {
+      try {
+        await rename(quarantine, this.lockDirectory);
+      } catch {
+        // A competing owner now controls the canonical lock path; keep the
+        // quarantined evidence rather than deleting an unverified lock.
+      }
+      throw error;
+    }
   }
 
   private async readLocalArtifact(digest: string, cid: string): Promise<Uint8Array> {

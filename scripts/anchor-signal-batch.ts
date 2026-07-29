@@ -28,6 +28,7 @@ import {
   normalizeStarkCurvePrivateKey,
   signSignalBatch,
   type StagedSignalBatchRecord,
+  type SubmittedSignalBatchRecord,
 } from "@/server/signal-batches";
 
 interface AnchorBatchEnvironment {
@@ -44,6 +45,13 @@ interface AnchorBatchEnvironment {
 interface ReceiptWrapper {
   value?: unknown;
 }
+
+interface RecoveryEventSource {
+  getEvents(filter: Parameters<RpcProvider["getEvents"]>[0]): Promise<unknown>;
+  getTransactionReceipt(transactionHash: string): Promise<unknown>;
+}
+
+const MAX_RECOVERY_EVENT_PAGES = 10_000;
 
 function required(environment: AnchorBatchEnvironment, name: keyof AnchorBatchEnvironment): string {
   const value = environment[name]?.trim();
@@ -69,6 +77,12 @@ function unwrapReceipt(receipt: unknown): unknown {
     return (receipt as ReceiptWrapper).value ?? receipt;
   }
   return receipt;
+}
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
 }
 
 function databaseState(value: unknown): DatabaseState {
@@ -175,17 +189,24 @@ async function prepareStage(input: {
   return { stageStore, stage };
 }
 
-async function findRecoveryReceipt(
-  provider: RpcProvider,
+export async function findRecoveryReceipt(
+  provider: RecoveryEventSource,
   stage: StagedSignalBatchRecord,
+  options: { maxPages?: number } = {},
 ): Promise<{ receipt: unknown; transactionHash: string }> {
   const selector = num.toHex(hash.getSelectorFromName("BatchAnchored"));
   const sequence = num.toHex(stage.artifact.batch.sequence);
   const transactionHashes = new Set<string>();
+  const continuationTokens = new Set<string>();
   let continuationToken: string | undefined;
+  const maxPages = options.maxPages ?? MAX_RECOVERY_EVENT_PAGES;
+  if (!Number.isSafeInteger(maxPages) || maxPages <= 0) {
+    throw new Error("Invalid recovery event page limit");
+  }
 
-  do {
-    const page = await provider.getEvents({
+  for (let pageNumber = 0; ; pageNumber += 1) {
+    if (pageNumber >= maxPages) throw new Error("RECOVERY_EVENT_PAGE_LIMIT_EXCEEDED");
+    const pageValue = await provider.getEvents({
       from_block: { block_number: 0 },
       to_block: "latest",
       address: stage.helperAddress,
@@ -195,11 +216,30 @@ async function findRecoveryReceipt(
         ? {}
         : { continuation_token: continuationToken }),
     });
-    for (const event of page.events) {
-      transactionHashes.add(event.transaction_hash);
+    const page = record(pageValue);
+    if (!page || !Array.isArray(page.events)) {
+      throw new Error("MALFORMED_RECOVERY_EVENT_PAGE");
     }
-    continuationToken = page.continuation_token;
-  } while (continuationToken !== undefined);
+    for (const eventValue of page.events) {
+      const event = record(eventValue);
+      if (!event || typeof event.transaction_hash !== "string") {
+        throw new Error("MALFORMED_RECOVERY_EVENT");
+      }
+      transactionHashes.add(
+        normalizeNonzeroStarkFieldElement(event.transaction_hash, "recovery transaction hash"),
+      );
+    }
+    const next = page.continuation_token;
+    if (next === undefined) break;
+    if (typeof next !== "string" || next.length === 0) {
+      throw new Error("MALFORMED_RECOVERY_CONTINUATION_TOKEN");
+    }
+    if (continuationTokens.has(next)) {
+      throw new Error("RECOVERY_CONTINUATION_TOKEN_CYCLE");
+    }
+    continuationTokens.add(next);
+    continuationToken = next;
+  }
 
   if (transactionHashes.size !== 1) {
     throw new Error(
@@ -221,6 +261,77 @@ async function findRecoveryReceipt(
     });
   }
   return { receipt, transactionHash };
+}
+
+export async function reconcileSubmittedTransaction(
+  provider: Pick<RecoveryEventSource, "getTransactionReceipt">,
+  stage: StagedSignalBatchRecord,
+  submitted: SubmittedSignalBatchRecord,
+): Promise<
+  | { status: "accepted"; receipt: unknown; transactionHash: string }
+  | { status: "retryable"; reason: string }
+> {
+  const transactionHash = normalizeNonzeroStarkFieldElement(
+    submitted.transactionHash,
+    "submitted transaction hash",
+  );
+  if (
+    submitted.version !== "canary-submitted-signal-batch-v1" ||
+    submitted.helperAddress !== stage.helperAddress ||
+    submitted.sequence !== stage.artifact.batch.sequence ||
+    submitted.artifactSha256 !== stage.artifactSha256 ||
+    transactionHash !== submitted.transactionHash
+  ) {
+    throw new Error("Submitted signal batch journal does not match the immutable stage");
+  }
+
+  let receipt: unknown;
+  try {
+    receipt = unwrapReceipt(await provider.getTransactionReceipt(transactionHash));
+  } catch (error) {
+    throw new Error("Submitted signal batch transaction is pending or ambiguous", {
+      cause: error,
+    });
+  }
+  const candidate = record(receipt);
+  const receiptHash = candidate?.transaction_hash;
+  let hashMatches = false;
+  try {
+    hashMatches = typeof receiptHash === "string" &&
+      normalizeNonzeroStarkFieldElement(receiptHash, "receipt transaction hash") ===
+        transactionHash;
+  } catch {
+    hashMatches = false;
+  }
+  const finality = typeof candidate?.finality_status === "string"
+    ? candidate.finality_status.toUpperCase()
+    : undefined;
+  const execution = typeof candidate?.execution_status === "string"
+    ? candidate.execution_status.toUpperCase()
+    : undefined;
+  if (
+    hashMatches &&
+    (finality === "REJECTED" || execution === "REJECTED" || execution === "REVERTED")
+  ) {
+    return {
+      status: "retryable",
+      reason: execution === "REVERTED" ? "TRANSACTION_REVERTED" : "TRANSACTION_REJECTED",
+    };
+  }
+
+  try {
+    matchAcceptedBatchAnchoredReceipt(receipt, {
+      helperAddress: stage.helperAddress,
+      expectedTransactionHash: transactionHash,
+      artifact: stage.artifact,
+      artifactSha256: stage.artifactSha256,
+    });
+    return { status: "accepted", receipt, transactionHash };
+  } catch (error) {
+    throw new Error("Submitted signal batch transaction is pending or ambiguous", {
+      cause: error,
+    });
+  }
 }
 
 export async function anchorSignalBatch(
@@ -272,47 +383,63 @@ export async function anchorSignalBatch(
     now,
   });
 
-  const helperNextSequence = await helperView(
-    provider,
-    helperAddress,
-    "get_next_batch_sequence",
-  );
-  const decision = decideSignalBatchSequence(
-    helperNextSequence,
-    stage.artifact.batch.sequence,
-  );
-
   let receipt: unknown;
   let expectedTransactionHash: string;
-  if (decision === "submit") {
-    const account = new Account({
-      provider,
-      address: operatorAccountAddress,
-      signer: operatorAccountPrivateKey,
-    });
-    const descriptor = buildSignalBatchAnchorCall(
-      helperAddress,
-      stage.artifact.batch.sequence,
-      stage.artifactSha256,
-    );
-    const call: Call = {
-      ...descriptor,
-      calldata: [...descriptor.calldata],
-    };
-    const submitted = await account.execute(call);
-    expectedTransactionHash = submitted.transaction_hash;
-    receipt = unwrapReceipt(
-      await provider.waitForTransaction(submitted.transaction_hash, {
-        successStates: [
-          TransactionFinalityStatus.ACCEPTED_ON_L2,
-          TransactionFinalityStatus.ACCEPTED_ON_L1,
-        ],
-      }),
-    );
+  const submittedJournal = await stageStore.loadSubmittedTransaction(stage);
+  if (submittedJournal) {
+    const resolution = await reconcileSubmittedTransaction(provider, stage, submittedJournal);
+    if (resolution.status === "retryable") {
+      await stageStore.clearSubmittedTransaction(stage, submittedJournal.transactionHash);
+      throw new Error(
+        `Submitted signal batch transaction definitively failed (${resolution.reason}); rerun to submit the exact stage again`,
+      );
+    }
+    receipt = resolution.receipt;
+    expectedTransactionHash = resolution.transactionHash;
   } else {
-    const recovered = await findRecoveryReceipt(provider, stage);
-    receipt = recovered.receipt;
-    expectedTransactionHash = recovered.transactionHash;
+    const helperNextSequence = await helperView(
+      provider,
+      helperAddress,
+      "get_next_batch_sequence",
+    );
+    const decision = decideSignalBatchSequence(
+      helperNextSequence,
+      stage.artifact.batch.sequence,
+    );
+    if (decision === "submit") {
+      const account = new Account({
+        provider,
+        address: operatorAccountAddress,
+        signer: operatorAccountPrivateKey,
+      });
+      const descriptor = buildSignalBatchAnchorCall(
+        helperAddress,
+        stage.artifact.batch.sequence,
+        stage.artifactSha256,
+      );
+      const call: Call = {
+        ...descriptor,
+        calldata: [...descriptor.calldata],
+      };
+      const submitted = await account.execute(call);
+      const journal = await stageStore.recordSubmittedTransaction(
+        stage,
+        submitted.transaction_hash,
+      );
+      expectedTransactionHash = journal.transactionHash;
+      receipt = unwrapReceipt(
+        await provider.waitForTransaction(journal.transactionHash, {
+          successStates: [
+            TransactionFinalityStatus.ACCEPTED_ON_L2,
+            TransactionFinalityStatus.ACCEPTED_ON_L1,
+          ],
+        }),
+      );
+    } else {
+      const recovered = await findRecoveryReceipt(provider, stage);
+      receipt = recovered.receipt;
+      expectedTransactionHash = recovered.transactionHash;
+    }
   }
 
   const transactionHash = await finalizeAcceptedSignalBatch(finalizedStore, {
@@ -323,6 +450,7 @@ export async function anchorSignalBatch(
     artifactCid: stage.artifactCid,
     receipt,
   });
+  await stageStore.clearSubmittedTransaction(stage, expectedTransactionHash);
   await stageStore.clearExact(stage.artifact.batch.sequence, stage.artifactSha256);
   return transactionHash;
 }

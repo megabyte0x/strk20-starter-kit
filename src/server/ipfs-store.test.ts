@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { sha256HexBytes } from "@/domain/canonical";
+import { cidV1FromSha256Hex } from "@/domain/cid";
 import { KuboReplicationTarget } from "./ipfs-store";
 
-const BYTES = new TextEncoder().encode('{"a":1}');
-const EXPECTED_CID = "bafkreiablk6x6xgfpiw5ss3vsdyevwaiijzzaxxdh3c45pvomitwvf7ymi";
-const ADD_URL =
-  "http://127.0.0.1:5001/api/v0/add?cid-version=1&raw-leaves=true&hash=sha2-256&pin=true";
+const BYTES = new Uint8Array(300_000).fill(0x61);
+const EXPECTED_CID = cidV1FromSha256Hex(sha256HexBytes(BYTES));
+const BLOCK_PUT_URL =
+  "http://127.0.0.1:5001/api/v0/block/put?cid-codec=raw&mhtype=sha2-256&mhlen=-1&pin=true&allow-big-block=false";
 
-test("Kubo replication posts the supplied bytes and accepts only their raw CIDv1", async () => {
+test("Kubo replication stores a payload beyond the add chunk boundary as one exact raw block", async () => {
   let requestedUrl: string | undefined;
   const fetchImpl: typeof fetch = async (input, init) => {
     requestedUrl = input.toString();
@@ -20,7 +22,7 @@ test("Kubo replication posts the supplied bytes and accepts only their raw CIDv1
     assert.equal(file.name, "artifact.json");
     assert.equal(file.type, "application/octet-stream");
     assert.deepEqual(new Uint8Array(await file.arrayBuffer()), BYTES);
-    return new Response(JSON.stringify({ Name: "", Hash: EXPECTED_CID, Size: "7" }), {
+    return new Response(JSON.stringify({ Key: EXPECTED_CID, Size: String(BYTES.length) }), {
       status: 200,
       headers: { "content-type": "application/json" },
     });
@@ -28,15 +30,14 @@ test("Kubo replication posts the supplied bytes and accepts only their raw CIDv1
   const target = new KuboReplicationTarget("http://127.0.0.1:5001/", fetchImpl);
 
   assert.deepEqual(await target.putBytes(BYTES), { cid: EXPECTED_CID });
-  assert.equal(requestedUrl, ADD_URL);
+  assert.equal(requestedUrl, BLOCK_PUT_URL);
 });
 
 test("Kubo replication rejects a CID that does not identify the supplied bytes", async () => {
   const fetchImpl: typeof fetch = async () =>
     new Response(
       JSON.stringify({
-        Name: "",
-        Hash: "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+        Key: "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
         Size: "0",
       }),
       { status: 200, headers: { "content-type": "application/json" } },
@@ -71,7 +72,7 @@ test("Kubo replication fails closed on a non-success response", async () => {
 test("Kubo replication fails closed on a malformed success response", async () => {
   const malformedResponses = [
     new Response("not-json", { status: 200 }),
-    new Response(JSON.stringify({ Name: "", Size: "7" }), {
+    new Response(JSON.stringify({ Size: "7" }), {
       status: 200,
       headers: { "content-type": "application/json" },
     }),

@@ -50,6 +50,10 @@ function stagedPath(directory: string, sequence: number): string {
   return path.join(directory, "batches", "staged", `${sequence}.json`);
 }
 
+function submittedPath(directory: string, sequence: number): string {
+  return path.join(directory, "batches", "staged", `${sequence}.submitted.json`);
+}
+
 function previousArtifact(): SignedSignalBatchArtifact {
   return {
     version: "canary-signed-signal-batch-v1",
@@ -472,6 +476,50 @@ test("rejects an invalid operator attestation before the first stage write", asy
     /invalid staged signal batch attestation/i,
   );
   assert.equal(await store.load(null), null);
+});
+
+test("journals one normalized submitted transaction for the exact immutable stage", async () => {
+  const directory = await makeDirectory();
+  const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
+  const store = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
+  const artifact = signSignalBatch(
+    assembleSignalBatch(state(), null, GENERATED_AT),
+    OPERATOR_PRIVATE_KEY,
+  );
+  const stage = await store.stage(
+    artifact,
+    cidV1FromSha256Hex(sha256Hex(artifact)),
+    null,
+  );
+
+  const submitted = await store.recordSubmittedTransaction(stage, "0X000DD");
+  assert.deepEqual(submitted, {
+    version: "canary-submitted-signal-batch-v1",
+    helperAddress: "0xabc",
+    sequence: 0,
+    artifactSha256: stage.artifactSha256,
+    transactionHash: "0xdd",
+  });
+  assert.equal(await readFile(submittedPath(directory, 0), "utf8"), canonicalJson(submitted));
+  assert.deepEqual(
+    await new FileSignalBatchStageStore(
+      directory,
+      "0xabc",
+      operatorPublicKey,
+    ).loadSubmittedTransaction(stage),
+    submitted,
+  );
+
+  await assert.rejects(
+    store.recordSubmittedTransaction(stage, "0xee"),
+    /different submitted signal batch transaction/i,
+  );
+  await assert.rejects(
+    store.clearSubmittedTransaction(stage, "0xee"),
+    /different submitted signal batch transaction/i,
+  );
+  await store.clearSubmittedTransaction(stage, "0xdd");
+  assert.equal(await store.loadSubmittedTransaction(stage), null);
 });
 
 test("leaves a finalized prior-sequence stage harmless across the crash window", async () => {

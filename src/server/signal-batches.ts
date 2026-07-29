@@ -28,6 +28,7 @@ const STARK_FIELD_PRIME = BigInt(
 );
 const U64_MAX = (1n << 64n) - 1n;
 const STAGE_VERSION = "canary-staged-signal-batch-v1" as const;
+const SUBMITTED_VERSION = "canary-submitted-signal-batch-v1" as const;
 const STAGE_FIELDS = [
   "version",
   "helperAddress",
@@ -35,6 +36,13 @@ const STAGE_FIELDS = [
   "artifact",
   "artifactSha256",
   "artifactCid",
+] as const;
+const SUBMITTED_FIELDS = [
+  "version",
+  "helperAddress",
+  "sequence",
+  "artifactSha256",
+  "transactionHash",
 ] as const;
 
 export type StarkFeltInput = string | number | bigint;
@@ -46,6 +54,14 @@ export interface StagedSignalBatchRecord {
   artifact: SignedSignalBatchArtifact;
   artifactSha256: string;
   artifactCid: string;
+}
+
+export interface SubmittedSignalBatchRecord {
+  version: typeof SUBMITTED_VERSION;
+  helperAddress: string;
+  sequence: number;
+  artifactSha256: string;
+  transactionHash: string;
 }
 
 export interface SignalBatchAnchorCall {
@@ -295,11 +311,132 @@ export class FileSignalBatchStageStore {
     await rm(stagePath);
   }
 
+  async recordSubmittedTransaction(
+    stage: StagedSignalBatchRecord,
+    transactionHashInput: StarkFeltInput,
+  ): Promise<SubmittedSignalBatchRecord> {
+    this.assertStageIdentity(stage);
+    const transactionHash = normalizedFelt(transactionHashInput, "submitted transaction hash", {
+      nonzero: true,
+    });
+    const record: SubmittedSignalBatchRecord = {
+      version: SUBMITTED_VERSION,
+      helperAddress: this.helperAddress,
+      sequence: stage.artifact.batch.sequence,
+      artifactSha256: stage.artifactSha256,
+      transactionHash,
+    };
+    const journalPath = this.submittedPathForSequence(record.sequence);
+    const temporaryPath = path.join(
+      this.stageDirectory,
+      `.${record.sequence}.${process.pid}.${randomUUID()}.submitted.tmp`,
+    );
+    await mkdir(this.stageDirectory, { recursive: true });
+    try {
+      await writeFile(temporaryPath, canonicalJson(record), {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+      try {
+        await link(temporaryPath, journalPath);
+        return record;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        const existing = await this.loadSubmittedTransaction(stage);
+        if (existing?.transactionHash !== transactionHash) {
+          throw new Error("Refusing to replace a different submitted signal batch transaction");
+        }
+        return existing;
+      }
+    } finally {
+      await rm(temporaryPath, { force: true }).catch(() => undefined);
+    }
+  }
+
+  async loadSubmittedTransaction(
+    stage: StagedSignalBatchRecord,
+  ): Promise<SubmittedSignalBatchRecord | null> {
+    this.assertStageIdentity(stage);
+    const journalPath = this.submittedPathForSequence(stage.artifact.batch.sequence);
+    let raw: string;
+    try {
+      raw = await readFile(journalPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+    try {
+      const value = JSON.parse(raw) as unknown;
+      if (!exactObject(value, SUBMITTED_FIELDS) || canonicalJson(value) !== raw) {
+        throw new Error("Malformed submitted signal batch transaction");
+      }
+      const candidate = value as unknown as SubmittedSignalBatchRecord;
+      if (
+        candidate.version !== SUBMITTED_VERSION ||
+        candidate.helperAddress !== this.helperAddress ||
+        candidate.sequence !== stage.artifact.batch.sequence ||
+        candidate.artifactSha256 !== stage.artifactSha256 ||
+        candidate.transactionHash !== normalizedFelt(
+          candidate.transactionHash,
+          "submitted transaction hash",
+          { nonzero: true },
+        )
+      ) {
+        throw new Error("Malformed submitted signal batch transaction");
+      }
+      return candidate;
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message === "Malformed submitted signal batch transaction"
+      ) {
+        throw error;
+      }
+      throw new Error("Malformed submitted signal batch transaction", { cause: error });
+    }
+  }
+
+  async clearSubmittedTransaction(
+    stage: StagedSignalBatchRecord,
+    transactionHashInput: StarkFeltInput,
+  ): Promise<void> {
+    const existing = await this.loadSubmittedTransaction(stage);
+    if (existing === null) return;
+    const transactionHash = normalizedFelt(transactionHashInput, "submitted transaction hash", {
+      nonzero: true,
+    });
+    if (existing.transactionHash !== transactionHash) {
+      throw new Error("Refusing to clear a different submitted signal batch transaction");
+    }
+    await rm(this.submittedPathForSequence(existing.sequence));
+  }
+
   private pathForSequence(sequence: number): string {
     if (!Number.isSafeInteger(sequence) || sequence < 0) {
       throw new Error("Invalid staged signal batch sequence");
     }
     return path.join(this.stageDirectory, `${sequence}.json`);
+  }
+
+  private submittedPathForSequence(sequence: number): string {
+    if (!Number.isSafeInteger(sequence) || sequence < 0) {
+      throw new Error("Invalid submitted signal batch sequence");
+    }
+    return path.join(this.stageDirectory, `${sequence}.submitted.json`);
+  }
+
+  private assertStageIdentity(stage: StagedSignalBatchRecord): void {
+    if (
+      stage.version !== STAGE_VERSION ||
+      stage.helperAddress !== this.helperAddress ||
+      stage.operatorAttestationPublicKey !== this.operatorPublicKey ||
+      !isSignedSignalBatchArtifactStructure(stage.artifact) ||
+      stage.artifactSha256 !== sha256Hex(stage.artifact) ||
+      stage.artifactCid !== cidV1FromSha256Hex(stage.artifactSha256)
+    ) {
+      throw new Error("Submitted transaction does not match the immutable staged signal batch");
+    }
   }
 
   private expectedNextSequence(

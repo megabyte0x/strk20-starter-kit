@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { canonicalBytes, sha256HexBytes } from "@/domain/canonical";
 import { cidV1FromSha256Hex } from "@/domain/cid";
 import type {
@@ -111,6 +113,31 @@ async function localArtifactBytes(
   return new Uint8Array(
     await readFile(path.join(directory, "public", `sha256-${digest.slice(2)}.json`)),
   );
+}
+
+function childProcess(
+  script: string,
+  environment: Record<string, string>,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "--eval", script],
+      {
+        cwd: process.cwd(),
+        env: { ...process.env, ...environment },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+    child.once("error", reject);
+    child.once("exit", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`replication child exited ${code}: ${stderr}`));
+    });
+  });
 }
 
 test("replicates both public artifact versions as exact local canonical bytes", async () => {
@@ -351,7 +378,7 @@ test("concurrent artifact writes preserve every independent ledger record", asyn
   );
 });
 
-test("two store instances serialize the same resolved ledger path without lost entries", async () => {
+test("two store instances preserve ledger entries while independent uploads overlap", async () => {
   const directory = await makeDirectory();
   const equivalentDirectory = path.join(directory, "nested", "..");
   const order: string[] = [];
@@ -396,14 +423,116 @@ test("two store instances serialize the same resolved ledger path without lost e
   releaseFirst();
   await Promise.all([firstWrite, secondWrite]);
 
-  assert.equal(secondEnteredBeforeRelease, false);
-  assert.deepEqual(order, ["first:start", "first:end", "second:start"]);
+  assert.equal(secondEnteredBeforeRelease, true);
+  assert.deepEqual(order.slice(0, 2), ["first:start", "second:start"]);
   assert.deepEqual(
     Object.keys(await readLedger(directory)).sort(),
     [REPORT, BATCH]
       .map((artifact) => sha256HexBytes(canonicalBytes(artifact)))
       .sort(),
   );
+});
+
+test("separate Node processes cannot lose independent replication ledger entries", async () => {
+  const directory = await makeDirectory();
+  const secondReport: ReleasedReportArtifact = {
+    ...REPORT,
+    postId: "post-subprocess",
+    reportId: "report-subprocess",
+  };
+  const storeUrl = pathToFileURL(path.join(process.cwd(), "src/server/replicating-store.ts")).href;
+  const canonicalUrl = pathToFileURL(path.join(process.cwd(), "src/domain/canonical.ts")).href;
+  const cidUrl = pathToFileURL(path.join(process.cwd(), "src/domain/cid.ts")).href;
+  const script = `
+    import { writeFile, readdir } from "node:fs/promises";
+    import path from "node:path";
+    import { ReplicatingContentStore } from ${JSON.stringify(storeUrl)};
+    import { sha256HexBytes } from ${JSON.stringify(canonicalUrl)};
+    import { cidV1FromSha256Hex } from ${JSON.stringify(cidUrl)};
+    const root = process.env.CANARY_TEST_ROOT;
+    const name = process.env.CANARY_TEST_NAME;
+    const artifact = JSON.parse(Buffer.from(process.env.CANARY_TEST_ARTIFACT, "base64url").toString("utf8"));
+    const store = new ReplicatingContentStore(root, {
+      async putBytes(bytes) {
+        await writeFile(path.join(root, name + ".ready"), "ready");
+        for (;;) {
+          const ready = (await readdir(root)).filter((entry) => entry.endsWith(".ready"));
+          if (ready.length === 2) break;
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        return { cid: cidV1FromSha256Hex(sha256HexBytes(bytes)) };
+      },
+    });
+    await store.putPublicArtifact(artifact);
+  `;
+  const encode = (artifact: ReleasedReportArtifact) =>
+    Buffer.from(JSON.stringify(artifact)).toString("base64url");
+
+  await Promise.all([
+    childProcess(script, {
+      CANARY_TEST_ROOT: directory,
+      CANARY_TEST_NAME: "first",
+      CANARY_TEST_ARTIFACT: encode(REPORT),
+    }),
+    childProcess(script, {
+      CANARY_TEST_ROOT: directory,
+      CANARY_TEST_NAME: "second",
+      CANARY_TEST_ARTIFACT: encode(secondReport),
+    }),
+  ]);
+
+  const ledger = await readLedger(directory);
+  const expectedDigests = [REPORT, secondReport].map((artifact) =>
+    sha256HexBytes(canonicalBytes(artifact))
+  );
+  assert.deepEqual(Object.keys(ledger).sort(), expectedDigests.sort());
+  assert.deepEqual(
+    expectedDigests.map((digest) => ledger[digest].state),
+    ["replicated", "replicated"],
+  );
+});
+
+test("a live ledger lock times out without mutation and a stale dead-owner lock is reclaimed", async () => {
+  const liveDirectory = await makeDirectory();
+  const lockOptions = { timeoutMs: 50, pollMs: 5, staleMs: 10 };
+  const createStore = (directory: string) => new (
+    ReplicatingContentStore as unknown as new (
+      root: string,
+      target: ReplicationTarget,
+      now?: () => Date,
+      options?: typeof lockOptions,
+    ) => ReplicatingContentStore
+  )(
+    directory,
+    targetFrom(async (bytes) => ({ cid: rawCid(bytes) })),
+    undefined,
+    lockOptions,
+  );
+  const writeLock = async (directory: string, pid: number, acquiredAt: string) => {
+    const lockDirectory = path.join(directory, "replication.json.lock");
+    await mkdir(lockDirectory, { recursive: true });
+    await writeFile(path.join(lockDirectory, "owner.json"), JSON.stringify({
+      version: "canary-replication-ledger-lock-v1",
+      ownerId: "test-owner",
+      pid,
+      target: path.join(directory, "replication.json"),
+      acquiredAt,
+    }));
+    return lockDirectory;
+  };
+
+  await writeLock(liveDirectory, process.pid, new Date().toISOString());
+  await assert.rejects(createStore(liveDirectory).putPublicArtifact(REPORT), /lock.*timed out/i);
+  await assert.rejects(access(path.join(liveDirectory, "replication.json")), { code: "ENOENT" });
+
+  const staleDirectory = await makeDirectory();
+  const staleLock = await writeLock(
+    staleDirectory,
+    2_147_483_647,
+    "2000-01-01T00:00:00.000Z",
+  );
+  assert.equal((await createStore(staleDirectory).putPublicArtifact(REPORT)).replication, "replicated");
+  await assert.rejects(access(staleLock), { code: "ENOENT" });
 });
 
 test("retry fails closed when local bytes are corrupt and never calls the target", async () => {
