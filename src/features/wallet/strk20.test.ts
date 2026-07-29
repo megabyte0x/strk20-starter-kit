@@ -139,6 +139,38 @@ test("publication wallet helper submits one descriptor and returns only after ac
   assert.equal(waitCalls, 1);
 });
 
+test("publication wallet helper classifies a no-hash transport failure as ambiguous", async () => {
+  await assert.rejects(
+    submitReportPublication({
+      account: {
+        strk20InvokeTransaction: async () => {
+          throw new Error("wallet response channel closed");
+        },
+      } as never,
+      specs: ["0.10"],
+      chain: snConstants.StarknetChainId.SN_SEPOLIA,
+      token: "0x1",
+      amount: "0x2",
+      recipient: "0x3",
+      helper: "0x4",
+      reportId: "report-1",
+      releasedArtifactSha256: `0x${"11".repeat(32)}`,
+      authorPublicKey: "0x7",
+    },
+    {
+      waitForTransaction: async () => {
+        throw new Error("must not wait without a transaction hash");
+      },
+    }),
+    (error: unknown) =>
+      error !== null &&
+      typeof error === "object" &&
+      "code" in error &&
+      error.code === "submission_unknown" &&
+      !("transactionHash" in error && error.transactionHash),
+  );
+});
+
 test("report commitment actions reject a zero or malformed token address", () => {
   const base = {
     amount: "0x2",

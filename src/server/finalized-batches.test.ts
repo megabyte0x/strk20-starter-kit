@@ -12,6 +12,7 @@ import { cidV1FromSha256Hex, feltPairFromSha256Hex } from "@/domain/cid";
 import type { SignedSignalBatchArtifact } from "@/domain/types";
 import {
   FileFinalizedBatchStore,
+  LazyVerifiedFinalizedSignalReader,
   finalizeAcceptedSignalBatch,
   matchAcceptedBatchAnchoredReceipt,
   type FinalizeSignalBatchInput,
@@ -505,4 +506,23 @@ test("fails closed on a corrupt existing ledger for reads and appends", async ()
     store.finalize(finalizeInput(artifact(1, first))),
     /malformed finalized batch ledger/i,
   );
+});
+
+test("lazy finalized reads retry key initialization after a transient RPC failure", async () => {
+  const directory = await makeDirectory();
+  let keyReads = 0;
+  const reader = new LazyVerifiedFinalizedSignalReader(
+    directory,
+    "0xabc",
+    async () => {
+      keyReads += 1;
+      if (keyReads === 1) throw new Error("temporary helper RPC failure");
+      return TEST_OPERATOR_PUBLIC_KEY;
+    },
+  );
+
+  await assert.rejects(reader.latest(), /temporary helper RPC failure/);
+  assert.equal(await reader.latest(), null);
+  assert.equal(await reader.latest(), null);
+  assert.equal(keyReads, 2, "the failed promise is cleared and the successful store remains cached");
 });

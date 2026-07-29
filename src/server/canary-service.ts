@@ -13,6 +13,7 @@ import {
   walletVoteTypedData,
 } from "@/domain/canonical";
 import { validateReleasedReportArtifact } from "@/domain/availability";
+import { cidV1FromSha256Hex } from "@/domain/cid";
 import { conflict, DomainError, notFound } from "@/domain/errors";
 import { rankPost, redditHot } from "@/domain/ranking";
 import { verifyStarkSignature } from "@/domain/signatures";
@@ -37,6 +38,7 @@ import type {
   ContentStore,
   ChainCommitmentVerifier,
   FinalizedSignalReader,
+  PublicationAnchorVerification,
   PublicationAnchorVerifier,
   Strk20Reconciler,
   WalletVoteVerifier,
@@ -79,6 +81,8 @@ interface ClaimTokenPayload {
 
 export type FeedSort = "hot" | "new";
 
+export const PUBLICATION_CLOCK_SKEW_MS = 5 * 60 * 1_000;
+
 const feltForText = (value: string): string =>
   num.toHex(hash.starknetKeccak(value));
 
@@ -95,6 +99,39 @@ function duplicatePublication(): DomainError {
     "DUPLICATE_REPORT_PUBLICATION",
     "The report already has a different immutable publication candidate",
     409,
+  );
+}
+
+function publicationFailureKind(
+  verification: PublicationAnchorVerification,
+): "retryable" | "terminal" | undefined {
+  if (verification.status !== "failed") return undefined;
+  return verification.failureKind === "retryable" &&
+    (verification.code === "TRANSACTION_REVERTED" ||
+      verification.code === "TRANSACTION_REJECTED")
+    ? "retryable"
+    : "terminal";
+}
+
+function exactPublicationCandidate(
+  post: PostRecord,
+  input: {
+    artifact: ReleasedReportArtifact;
+    artifactSha256: string;
+  },
+  expectedCid: string,
+): boolean {
+  return Boolean(
+    post.releaseArtifact &&
+    post.releaseArtifactSha256 === input.artifactSha256 &&
+    canonicalJson(post.releaseArtifact) === canonicalJson(input.artifact) &&
+    post.id === input.artifact.postId &&
+    post.reportId === input.artifact.reportId &&
+    post.organizationId === input.artifact.organizationId &&
+    post.publishedAt === input.artifact.publishedAt &&
+    post.confirmationKind === input.artifact.confirmationKind &&
+    post.releaseArtifactCid === expectedCid &&
+    post.publicPackageCid === expectedCid
   );
 }
 
@@ -290,32 +327,6 @@ export class CanaryService {
     if (report.status !== "confirmed" && report.status !== "demo_confirmed") {
       throw conflict("The confidential report is not confirmed");
     }
-    const alreadyPublished = report.postId
-      ? state.posts.find((post) => post.id === report.postId)
-      : undefined;
-    if (alreadyPublished) {
-      if (
-        !alreadyPublished.releaseArtifact ||
-        alreadyPublished.releaseArtifactSha256 !== input.artifactSha256 ||
-        canonicalJson(alreadyPublished.releaseArtifact) !== canonicalJson(input.artifact) ||
-        alreadyPublished.id !== input.artifact.postId ||
-        alreadyPublished.publishedAt !== input.artifact.publishedAt
-      ) {
-        throw duplicatePublication();
-      }
-      const existingTransaction = alreadyPublished.anchorTransactionHash;
-      if (alreadyPublished.publicationStatus !== "failed") {
-        if (existingTransaction !== input.publicationTransactionHash) {
-          throw duplicatePublication();
-        }
-        if (
-          alreadyPublished.publicationStatus === "anchored" ||
-          alreadyPublished.publicationStatus === "demo"
-        ) {
-          return this.toPublicPost(alreadyPublished, state);
-        }
-      }
-    }
 
     const computedDigest = sha256Hex(input.artifact);
     if (computedDigest !== input.artifactSha256) {
@@ -357,10 +368,103 @@ export class CanaryService {
       );
     }
 
+    const publishedAt = Date.parse(input.artifact.publishedAt);
+    const reportCreatedAt = Date.parse(report.createdAt);
+    if (publishedAt < reportCreatedAt) {
+      throw new DomainError(
+        "MALFORMED_INPUT",
+        "Publication timestamp cannot predate the confidential report",
+        400,
+      );
+    }
+
+    const expectedCid = cidV1FromSha256Hex(input.artifactSha256);
+    const reservationNow = this.now().getTime();
+    const reservation = await this.options.repository.transaction((draft) => {
+      const current = draft.reports.find((candidate) => candidate.id === input.reportId);
+      if (!current) throw notFound("Report");
+      if (current.status !== "confirmed" && current.status !== "demo_confirmed") {
+        throw conflict("The confidential report is not confirmed");
+      }
+
+      const occupied = draft.posts.filter((post) => post.id === input.artifact.postId);
+      if (occupied.length > 1 || (occupied[0] && occupied[0].reportId !== current.id)) {
+        throw duplicatePublication();
+      }
+      const existing = current.postId
+        ? draft.posts.find((post) => post.id === current.postId)
+        : occupied[0];
+      if (current.postId && !existing) {
+        throw new Error("Published report is missing its post");
+      }
+      if (existing) {
+        if (!exactPublicationCandidate(existing, input, expectedCid)) {
+          throw duplicatePublication();
+        }
+        if (!current.postId) {
+          current.postId = existing.id;
+          current.publishedAt = existing.publishedAt;
+        }
+        if (existing.publicationStatus !== "failed") {
+          if (existing.anchorTransactionHash !== input.publicationTransactionHash) {
+            throw duplicatePublication();
+          }
+          return {
+            complete:
+              existing.publicationStatus === "anchored" ||
+              existing.publicationStatus === "demo",
+            postId: existing.id,
+          };
+        }
+        if (existing.publicationFailureKind !== "retryable") {
+          if (existing.anchorTransactionHash !== input.publicationTransactionHash) {
+            throw duplicatePublication();
+          }
+          return { complete: true, postId: existing.id };
+        }
+        existing.anchorTransactionHash = input.publicationTransactionHash;
+        existing.publicationStatus = "pending";
+        delete existing.publicationFailureKind;
+        return { complete: false, postId: existing.id };
+      }
+
+      if (publishedAt > reservationNow + PUBLICATION_CLOCK_SKEW_MS) {
+        throw new DomainError(
+          "MALFORMED_INPUT",
+          "Publication timestamp exceeds the allowed five-minute clock skew",
+          400,
+        );
+      }
+      const post: PostRecord = {
+        id: input.artifact.postId,
+        reportId: current.id,
+        organizationId: current.organizationId,
+        publicPackage: input.artifact.publicPackage,
+        publicPackageCid: expectedCid,
+        publishedAt: input.artifact.publishedAt,
+        confirmationKind: input.artifact.confirmationKind,
+        payoutState: "open",
+        releaseArtifact: input.artifact,
+        releaseArtifactCid: expectedCid,
+        releaseArtifactSha256: input.artifactSha256,
+        anchorTransactionHash: input.publicationTransactionHash,
+        publicationStatus: "pending",
+      };
+      current.postId = post.id;
+      current.publishedAt = post.publishedAt;
+      draft.posts.push(post);
+      return { complete: false, postId: post.id };
+    });
+    if (reservation.complete) return this.projectMutationPost(reservation.postId);
+
     const { cid } = await this.options.contentStore.putPublicArtifact(input.artifact);
+    if (cid !== expectedCid) {
+      throw new Error("Public artifact store returned a CID that does not match the reserved digest");
+    }
     let publicationStatus: "pending" | "anchored" | "failed" | "demo" = "demo";
+    let verification: PublicationAnchorVerification | undefined;
     if (this.options.availabilityConfig.mode === "real") {
-      const verification = await this.options.publicationAnchorVerifier.verifyReportPublished({
+      verification = await this.options.publicationAnchorVerifier.verifyReportPublished({
         transactionHash: input.publicationTransactionHash!,
         helperAddress: this.options.availabilityConfig.publicationHelperAddress,
         reportIdHash: feltForText(report.id),
@@ -372,57 +476,33 @@ export class CanaryService {
         : verification.status;
     }
 
-    return this.options.repository.transaction((draft) => {
+    const postId = await this.options.repository.transaction((draft) => {
       const current = draft.reports.find((candidate) => candidate.id === input.reportId);
       if (!current) throw notFound("Report");
-      if (current.postId) {
-        const post = draft.posts.find((candidate) => candidate.id === current.postId);
-        if (!post) throw new Error("Published report is missing its post");
-        if (
-          !post.releaseArtifact ||
-          post.releaseArtifactSha256 !== input.artifactSha256 ||
-          canonicalJson(post.releaseArtifact) !== canonicalJson(input.artifact) ||
-          post.id !== input.artifact.postId ||
-          post.publishedAt !== input.artifact.publishedAt ||
-          (post.publicationStatus !== "failed" &&
-            post.anchorTransactionHash !== input.publicationTransactionHash)
-        ) {
-          throw duplicatePublication();
-        }
-        if (
-          post.publicationStatus === "anchored" ||
-          post.publicationStatus === "demo"
-        ) {
-          return this.toPublicPost(post, draft);
-        }
-        if (post.publicationStatus === "failed" || post.anchorTransactionHash === input.publicationTransactionHash) {
-          post.anchorTransactionHash = input.publicationTransactionHash;
-          post.publicationStatus = publicationStatus;
-          post.releaseArtifactCid = cid;
-          post.publicPackageCid = cid;
-        }
-        return this.toPublicPost(post, draft);
+      const post = current.postId
+        ? draft.posts.find((candidate) => candidate.id === current.postId)
+        : undefined;
+      if (!post) throw new Error("Published report is missing its post");
+      if (!exactPublicationCandidate(post, input, expectedCid)) {
+        throw duplicatePublication();
       }
-      const post: PostRecord = {
-        id: input.artifact.postId,
-        reportId: current.id,
-        organizationId: current.organizationId,
-        publicPackage: input.artifact.publicPackage,
-        publicPackageCid: cid,
-        publishedAt: input.artifact.publishedAt,
-        confirmationKind: input.artifact.confirmationKind,
-        payoutState: "open",
-        releaseArtifact: input.artifact,
-        releaseArtifactCid: cid,
-        releaseArtifactSha256: input.artifactSha256,
-        anchorTransactionHash: input.publicationTransactionHash,
-        publicationStatus,
-      };
-      current.postId = post.id;
-      current.publishedAt = post.publishedAt;
-      draft.posts.push(post);
-      return this.toPublicPost(post, draft);
+      if (post.publicationStatus === "anchored" || post.publicationStatus === "demo") {
+        return post.id;
+      }
+      if (post.anchorTransactionHash === input.publicationTransactionHash) {
+        if (post.publicationStatus === "failed" && post.publicationFailureKind === "terminal") {
+          return post.id;
+        }
+        post.publicationStatus = publicationStatus;
+        if (verification?.status === "failed") {
+          post.publicationFailureKind = publicationFailureKind(verification);
+        } else {
+          delete post.publicationFailureKind;
+        }
+      }
+      return post.id;
     });
+    return this.projectMutationPost(postId);
   }
 
   async listFeed(sort: FeedSort = "hot"): Promise<PublicPostDto[]> {
@@ -494,7 +574,7 @@ export class CanaryService {
       chainId: this.options.chainId,
     };
 
-    return this.options.repository.transaction((draft) => {
+    const postId = await this.options.repository.transaction((draft) => {
       const currentPost = draft.posts.find((candidate) => candidate.id === input.postId);
       if (!currentPost) throw notFound("Post");
       const existing = draft.votes.find(
@@ -506,7 +586,7 @@ export class CanaryService {
         existing.signature = publicProof.signature;
         existing.chainId = publicProof.chainId;
         if (existing.intentHash === intentHash) {
-          return { ...this.toPublicPost(currentPost, draft), voteVerificationKind: verification.kind };
+          return currentPost.id;
         }
         existing.direction = input.direction;
         existing.intentHash = intentHash;
@@ -522,8 +602,12 @@ export class CanaryService {
           ...publicProof,
         });
       }
-      return { ...this.toPublicPost(currentPost, draft), voteVerificationKind: verification.kind };
+      return currentPost.id;
     });
+    return {
+      ...await this.projectMutationPost(postId),
+      voteVerificationKind: verification.kind,
+    };
   }
 
   async tip(input: {
@@ -845,7 +929,23 @@ export class CanaryService {
       tipsOpen: post.payoutState !== "closed",
       publicationStatus: post.publicationStatus ??
         (this.options.availabilityConfig.mode === "demo" ? "demo" : "pending"),
+      ...(post.publicationStatus === "failed"
+        ? { publicationRetryable: post.publicationFailureKind === "retryable" }
+        : {}),
     };
+  }
+
+  private async projectMutationPost(postId: string): Promise<PublicPostDto> {
+    const state = await this.options.repository.read();
+    const post = state.posts.find((candidate) => candidate.id === postId);
+    if (!post) throw new Error("Publication mutation post is missing");
+    if (this.options.availabilityConfig.mode === "demo") {
+      return this.toPublicPost(post, state);
+    }
+    return this.toFinalizedPublicPost(
+      post,
+      await this.options.finalizedSignalReader.latest(),
+    );
   }
 
   private toFinalizedPublicPost(
@@ -872,7 +972,10 @@ export class CanaryService {
       supportScore,
       hotScore: redditHot(supportScore, post.publishedAt),
       tipsOpen: aggregate?.tipsOpen ?? true,
-      publicationStatus: "anchored",
+      publicationStatus: post.publicationStatus ?? "pending",
+      ...(post.publicationStatus === "failed"
+        ? { publicationRetryable: post.publicationFailureKind === "retryable" }
+        : {}),
     };
   }
 

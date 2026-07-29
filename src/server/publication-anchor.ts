@@ -1,7 +1,9 @@
 import { hash, num } from "starknet";
 import { feltPairFromSha256Hex } from "@/domain/cid";
 import type {
+  PublicationAnchorFailureCode,
   PublicationAnchorVerificationInput,
+  PublicationAnchorVerification,
   PublicationAnchorVerifier,
 } from "./ports";
 
@@ -49,6 +51,14 @@ function exactFeltArray(value: unknown, length: number): string[] | null {
   return normalized.every((entry): entry is string => entry !== null) ? normalized : null;
 }
 
+function failed(
+  failureKind: "retryable" | "terminal",
+  code: PublicationAnchorFailureCode,
+  reason: string,
+): PublicationAnchorVerification {
+  return { status: "failed", failureKind, code, reason };
+}
+
 export class StarknetPublicationAnchorVerifier implements PublicationAnchorVerifier {
   constructor(private readonly receiptSource: PublicationReceiptSource) {}
 
@@ -69,14 +79,16 @@ export class StarknetPublicationAnchorVerifier implements PublicationAnchorVerif
       return { status: "pending" as const, reason: "Publication receipt is not yet available" };
     }
 
-    if (receipt.transaction_hash !== undefined) {
-      const receiptHash = normalizedFelt(receipt.transaction_hash);
-      const requestedHash = normalizedFelt(input.transactionHash);
+    const requestedHash = normalizedFelt(input.transactionHash);
+    for (const receiptHashValue of [receipt.transaction_hash, receipt.transactionHash]) {
+      if (receiptHashValue === undefined) continue;
+      const receiptHash = normalizedFelt(receiptHashValue);
       if (!receiptHash || !requestedHash || receiptHash !== requestedHash) {
-        return {
-          status: "failed" as const,
-          reason: "Receipt transaction hash does not match the publication transaction",
-        };
+        return failed(
+          "terminal",
+          "RECEIPT_TRANSACTION_MISMATCH",
+          "Receipt transaction hash does not match the publication transaction",
+        );
       }
     }
 
@@ -87,18 +99,27 @@ export class StarknetPublicationAnchorVerifier implements PublicationAnchorVerif
       execution === "REVERTED" ||
       execution === "REJECTED"
     ) {
-      return {
-        status: "failed" as const,
-        reason: execution === "REVERTED"
-          ? "Publication transaction reverted"
-          : "Publication transaction was rejected",
-      };
+      return execution === "REVERTED"
+        ? failed(
+            "retryable",
+            "TRANSACTION_REVERTED",
+            "Publication transaction reverted",
+          )
+        : failed(
+            "retryable",
+            "TRANSACTION_REJECTED",
+            "Publication transaction was rejected",
+          );
     }
     if (!finality || !ACCEPTED_FINALITY.has(finality)) {
       return { status: "pending" as const, reason: "Publication transaction is not accepted" };
     }
     if (execution !== "SUCCEEDED") {
-      return { status: "failed" as const, reason: "Accepted publication receipt is malformed" };
+      return failed(
+        "terminal",
+        "MALFORMED_ACCEPTED_RECEIPT",
+        "Accepted publication receipt is malformed",
+      );
     }
 
     const helperAddress = normalizedFelt(input.helperAddress);
@@ -131,10 +152,11 @@ export class StarknetPublicationAnchorVerifier implements PublicationAnchorVerif
     });
 
     if (matching.length !== 1) {
-      return {
-        status: "failed" as const,
-        reason: "Accepted receipt must contain exactly one matching ReportPublished event",
-      };
+      return failed(
+        "terminal",
+        "REPORT_PUBLISHED_EVENT_MISMATCH",
+        "Accepted receipt must contain exactly one matching ReportPublished event",
+      );
     }
     return { status: "accepted" as const };
   }
@@ -142,9 +164,10 @@ export class StarknetPublicationAnchorVerifier implements PublicationAnchorVerif
 
 export class DemoPublicationAnchorVerifier implements PublicationAnchorVerifier {
   async verifyReportPublished() {
-    return {
-      status: "failed" as const,
-      reason: "Demo publications are local and are not chain-verified",
-    };
+    return failed(
+      "terminal",
+      "DEMO_LOCAL_ONLY",
+      "Demo publications are local and are not chain-verified",
+    );
   }
 }

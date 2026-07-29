@@ -62,6 +62,7 @@ interface RawPost {
   supportScore: number;
   hotScore: number;
   publicationStatus: "pending" | "anchored" | "failed" | "demo";
+  publicationRetryable?: boolean;
 }
 
 function messageFromEnvelope(value: unknown, fallback: string): { message: string; code?: string } {
@@ -176,6 +177,7 @@ function post(raw: RawPost): PublicPost {
     hotRank: raw.hotScore,
     token: { address: addrSTRK, symbol: "STRK", decimals: 18 },
     publicationStatus: raw.publicationStatus,
+    publicationRetryable: raw.publicationRetryable,
   };
 }
 

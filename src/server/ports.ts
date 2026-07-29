@@ -33,10 +33,28 @@ export interface PublicationAnchorVerificationInput {
   authorPublicKeyHash: string;
 }
 
+export type PublicationAnchorFailureCode =
+  | "TRANSACTION_REVERTED"
+  | "TRANSACTION_REJECTED"
+  | "RECEIPT_TRANSACTION_MISMATCH"
+  | "MALFORMED_ACCEPTED_RECEIPT"
+  | "REPORT_PUBLISHED_EVENT_MISMATCH"
+  | "DEMO_LOCAL_ONLY";
+
+export type PublicationAnchorVerification =
+  | { status: "accepted" }
+  | { status: "pending"; reason?: string }
+  | {
+      status: "failed";
+      failureKind: "retryable" | "terminal";
+      code: PublicationAnchorFailureCode;
+      reason: string;
+    };
+
 export interface PublicationAnchorVerifier {
   verifyReportPublished(
     input: PublicationAnchorVerificationInput,
-  ): Promise<{ status: "accepted" | "pending" | "failed"; reason?: string }>;
+  ): Promise<PublicationAnchorVerification>;
 }
 
 export interface CommitmentVerification {

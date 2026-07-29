@@ -29,6 +29,7 @@ export type Strk20FailureCode =
   | "insufficient_private_balance"
   | "proof_failed"
   | "submission_failed"
+  | "submission_unknown"
   | "reverted"
   | "confirmation_delayed";
 
@@ -185,6 +186,12 @@ function classifyWalletError(error: unknown): Strk20ActionError {
     );
   }
   return new Strk20ActionError("submission_failed", message || "Wallet submission failed.");
+}
+
+function objectValue(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
 }
 
 export async function submitStrk20Transfer(input: {
@@ -378,22 +385,37 @@ export async function submitReportPublication(
   });
   if (!gate.ready) throw new Strk20ActionError("submission_failed", gate.message);
 
+  let actions: WALLET_API.STRK20_ACTION[];
+  try {
+    actions = buildPublicationActions(input);
+  } catch (error) {
+    throw new Strk20ActionError(
+      "submission_failed",
+      error instanceof Error ? error.message : "Publication action configuration is invalid.",
+    );
+  }
   let transactionHash: string;
   try {
-    const result = await input.account.strk20InvokeTransaction(
-      buildPublicationActions(input),
-    );
+    const result = await input.account.strk20InvokeTransaction(actions);
     transactionHash = result.transaction_hash;
     input.onSubmitted?.(transactionHash);
   } catch (error) {
-    throw classifyWalletError(error);
+    const classified = classifyWalletError(error);
+    if (classified.code === "submission_failed") {
+      throw new Strk20ActionError(
+        "submission_unknown",
+        "The wallet response ended before a transaction hash was returned. Reconcile the wallet or chain before retrying.",
+      );
+    }
+    throw classified;
   }
 
   try {
-    const receipt: any = await (
+    const receipt: unknown = await (
       waiter ?? myFrontendProviders[gate.providerIndex]
     ).waitForTransaction(transactionHash, { retries: 120, retryInterval: 3000 });
-    const value = receipt?.value ?? receipt;
+    const receiptObject = objectValue(receipt);
+    const value = objectValue(receiptObject?.value) ?? receiptObject;
     if (value?.execution_status === "REVERTED") {
       throw new Strk20ActionError(
         "reverted",

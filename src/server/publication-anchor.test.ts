@@ -64,8 +64,19 @@ test("a bare or mismatched transaction hash is not publication proof", async () 
   const mismatched = await verify(acceptedReceipt([event()], { transaction_hash: "0xdef" }));
   assert.deepEqual(mismatched, {
     status: "failed",
+    failureKind: "terminal",
+    code: "RECEIPT_TRANSACTION_MISMATCH",
     reason: "Receipt transaction hash does not match the publication transaction",
   });
+  const camelCaseMismatch = await verify(acceptedReceipt([event()], {
+    transaction_hash: undefined,
+    transactionHash: "0xdef",
+  }));
+  assert.equal(camelCaseMismatch.status, "failed");
+  if (camelCaseMismatch.status === "failed") {
+    assert.equal(camelCaseMismatch.failureKind, "terminal");
+    assert.equal(camelCaseMismatch.code, "RECEIPT_TRANSACTION_MISMATCH");
+  }
 });
 
 test("pending, reverted, and rejected receipt outcomes are classified without throwing", async () => {
@@ -78,6 +89,10 @@ test("pending, reverted, and rejected receipt outcomes are classified without th
   ]) {
     const result = await verify(receipt);
     assert.equal(result.status, "failed");
+    if (result.status === "failed") {
+      assert.equal(result.failureKind, "retryable");
+      assert.match(result.code, /^TRANSACTION_(?:REVERTED|REJECTED)$/);
+    }
   }
 
   const unavailable = new StarknetPublicationAnchorVerifier({

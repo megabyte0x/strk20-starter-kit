@@ -28,6 +28,7 @@ import type {
 const temporaryDirectories: string[] = [];
 const validSignature: StarkSignature = { r: "0x1", s: "0x1" };
 const validWalletSignature = ["0x1", "0x2"];
+const DEFAULT_NOW = "2026-07-29T00:00:00.000Z";
 
 afterEach(async () => {
   await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true })));
@@ -100,7 +101,7 @@ async function fixture(options: {
         return null;
       },
     },
-    now: options.now,
+    now: options.now ?? (() => new Date(DEFAULT_NOW)),
     signatureVerifier: (_publicKey, _messageHash, signature) => signature.s === "0x1",
   });
   return { directory, organization, repository, service };
@@ -138,7 +139,7 @@ async function publishedFixture(options: Parameters<typeof fixture>[0] = {}) {
       reportHash: report.reportHash,
       authorPublicKey: report.authorPublicKey,
       releaseSignature: validSignature,
-      publishedAt: "2026-07-29T00:00:00.000Z",
+      publishedAt: report.createdAt,
       confirmationKind: options.mode === "demo" ? "demo" : "chain",
       publicPackage: {
       title: "Released report",
@@ -348,7 +349,12 @@ test("a failed publication may resubmit only the same artifact with a different 
       async verifyReportPublished(input) {
         transactions.push(input.transactionHash);
         return input.transactionHash === "0xf1"
-          ? { status: "failed", reason: "reverted" }
+          ? {
+              status: "failed",
+              failureKind: "retryable",
+              code: "TRANSACTION_REVERTED",
+              reason: "Publication transaction reverted",
+            }
           : { status: "accepted" };
       },
     },
@@ -375,6 +381,63 @@ test("a failed publication may resubmit only the same artifact with a different 
   });
   assert.equal(anchored.publicationStatus, "anchored");
   assert.deepEqual(transactions, ["0xf1", "0xf2"]);
+});
+
+test("accepted noncanonical publication failures are terminal while reverted failures are retryable", async () => {
+  const transactions: string[] = [];
+  const context = await submittedFixture({
+    publicationAnchorVerifier: {
+      async verifyReportPublished(input) {
+        transactions.push(input.transactionHash);
+        if (input.transactionHash === "0xf1") {
+          return {
+            status: "failed",
+            failureKind: "retryable",
+            code: "TRANSACTION_REVERTED",
+            reason: "Publication transaction reverted",
+          } as const;
+        }
+        if (input.transactionHash === "0xf2") {
+          return {
+            status: "failed",
+            failureKind: "terminal",
+            code: "REPORT_PUBLISHED_EVENT_MISMATCH",
+            reason: "Accepted receipt does not contain one canonical publication event",
+          } as const;
+        }
+        return { status: "accepted" } as const;
+      },
+    },
+  });
+  const artifact = publicationInput({}, "0xf1");
+
+  const retryable = await context.service.publishReport(artifact);
+  assert.equal(retryable.publicationStatus, "failed");
+  assert.equal(retryable.publicationRetryable, true);
+  let state = await context.repository.read();
+  assert.equal(state.posts[0].publicationFailureKind, "retryable");
+
+  const terminal = await context.service.publishReport({
+    ...artifact,
+    publicationTransactionHash: "0xf2",
+  });
+  assert.equal(terminal.publicationStatus, "failed");
+  assert.equal(terminal.publicationRetryable, false);
+  state = await context.repository.read();
+  assert.equal(state.posts[0].publicationFailureKind, "terminal");
+  assert.equal(state.posts[0].anchorTransactionHash, "0xf2");
+
+  const exactTerminalRetry = await context.service.publishReport({
+    ...artifact,
+    publicationTransactionHash: "0xf2",
+  });
+  assert.equal(exactTerminalRetry.publicationRetryable, false);
+  await assert.rejects(
+    context.service.publishReport({ ...artifact, publicationTransactionHash: "0xf3" }),
+    expectDomainCode("DUPLICATE_REPORT_PUBLICATION"),
+  );
+  assert.deepEqual(transactions, ["0xf1", "0xf2"]);
+  assert.deepEqual(await context.service.listFeed(), []);
 });
 
 test("concurrent exact retries never downgrade an anchored publication to pending", async () => {
@@ -405,6 +468,180 @@ test("concurrent exact retries never downgrade an anchored publication to pendin
   await slowPending;
 
   assert.equal((await context.repository.read()).posts[0].publicationStatus, "anchored");
+});
+
+test("the first valid publication candidate wins before slower storage or receipt work", async () => {
+  let releaseFirstWrite!: () => void;
+  let firstWriteStarted!: () => void;
+  const firstWrite = new Promise<void>((resolve) => { firstWriteStarted = resolve; });
+  const writeGate = new Promise<void>((resolve) => { releaseFirstWrite = resolve; });
+  const directory = await mkdtemp(path.join(os.tmpdir(), "canary-candidate-race-"));
+  temporaryDirectories.push(directory);
+  const local = new LocalContentAddressedStore(path.join(directory, "cas"));
+  const context = await submittedFixture({
+    contentStore: {
+      putEncryptedEnvelope: (envelope) => local.putEncryptedEnvelope(envelope),
+      async putPublicArtifact(artifact) {
+        if (artifact.version === "canary-released-report-v1" && artifact.postId === "candidate-a") {
+          firstWriteStarted();
+          await writeGate;
+        }
+        return local.putPublicArtifact(artifact);
+      },
+    },
+  });
+  const candidateA = publicationInput({ postId: "candidate-a" });
+  const candidateB = publicationInput({ postId: "candidate-b" }, "0x333");
+
+  const slowA = context.service.publishReport(candidateA);
+  await firstWrite;
+  const fastB = context.service.publishReport(candidateB);
+  const fastBResult = await fastB.then(
+    (value) => ({ status: "fulfilled" as const, value }),
+    (reason: unknown) => ({ status: "rejected" as const, reason }),
+  );
+  releaseFirstWrite();
+  const slowAResult = await slowA.then(
+    (value) => ({ status: "fulfilled" as const, value }),
+    (reason: unknown) => ({ status: "rejected" as const, reason }),
+  );
+  assert.equal(slowAResult.status, "fulfilled");
+  assert.equal(fastBResult.status, "rejected");
+  if (slowAResult.status === "fulfilled") assert.equal(slowAResult.value.id, "candidate-a");
+  if (fastBResult.status === "rejected") {
+    assert.ok(expectDomainCode("DUPLICATE_REPORT_PUBLICATION")(fastBResult.reason));
+  }
+  const state = await context.repository.read();
+  assert.equal(state.posts.length, 1);
+  assert.equal(state.posts[0].id, "candidate-a");
+  assert.equal(state.reports[0].postId, "candidate-a");
+});
+
+test("a reserved candidate survives storage failure, rejects replacement, and completes on exact retry", async () => {
+  let writes = 0;
+  const directory = await mkdtemp(path.join(os.tmpdir(), "canary-storage-retry-"));
+  temporaryDirectories.push(directory);
+  const local = new LocalContentAddressedStore(path.join(directory, "cas"));
+  const context = await submittedFixture({
+    contentStore: {
+      async putEncryptedEnvelope() { return { cid: "encrypted" }; },
+      async putPublicArtifact(artifact) {
+        writes += 1;
+        if (writes === 1) throw new Error("storage temporarily unavailable");
+        return local.putPublicArtifact(artifact);
+      },
+    },
+  });
+  const first = publicationInput({ postId: "reserved-post" });
+  await assert.rejects(context.service.publishReport(first), /storage temporarily unavailable/);
+  await assert.rejects(
+    context.service.publishReport(publicationInput({ postId: "replacement-post" }, "0x333")),
+    expectDomainCode("DUPLICATE_REPORT_PUBLICATION"),
+  );
+  const state = await context.repository.read();
+  assert.equal(state.posts.length, 1);
+  assert.equal(state.posts[0].id, "reserved-post");
+  const completed = await context.service.publishReport(first);
+  assert.equal(completed.publicationStatus, "anchored");
+  assert.equal(writes, 2);
+});
+
+test("a demo reservation is excluded until its public artifact is durably stored", async () => {
+  const context = await submittedFixture({
+    mode: "demo",
+    contentStore: {
+      async putEncryptedEnvelope() { return { cid: "encrypted" }; },
+      async putPublicArtifact() { throw new Error("demo storage unavailable"); },
+    },
+  });
+  const input = {
+    ...publicationInput({ confirmationKind: "demo" }),
+    publicationTransactionHash: undefined,
+  };
+  await assert.rejects(context.service.publishReport(input), /demo storage unavailable/);
+  assert.deepEqual(await context.service.listFeed(), []);
+  const state = await context.repository.read();
+  assert.equal(state.posts.length, 1);
+  assert.equal(state.posts[0].publicationStatus, "pending");
+});
+
+test("post IDs are globally unique across sequential and concurrent report publication", async () => {
+  const context = await submittedFixture();
+  const envelope: CiphertextEnvelope = {
+    version: "canary-envelope-v1",
+    algorithm: "test",
+    ephemeralPublicKey: "public",
+    nonce: "nonce",
+    ciphertext: "second-report",
+  };
+  const second = await context.service.submitReport({
+    reportId: "report-2",
+    organizationId: context.organization.id,
+    encryptedDigest: sha256Hex(envelope),
+    reportHash: "0x654321",
+    authorPublicKey: "0xdef",
+    authorSignature: validSignature,
+    commitmentTransactionHash: "0x112",
+    envelope,
+  });
+  const firstInput = publicationInput({ postId: "globally-shared-post" });
+  const secondArtifact = buildReleasedReportArtifact({
+    ...firstInput.artifact,
+    postId: "globally-shared-post",
+    reportId: second.id,
+    reportHash: second.reportHash,
+    authorPublicKey: second.authorPublicKey,
+  });
+  const secondInput = {
+    reportId: second.id,
+    artifact: secondArtifact,
+    artifactSha256: sha256Hex(secondArtifact),
+    publicationTransactionHash: "0x333",
+  };
+
+  const concurrent = await Promise.allSettled([
+    context.service.publishReport(firstInput),
+    context.service.publishReport(secondInput),
+  ]);
+  assert.equal(concurrent.filter((result) => result.status === "fulfilled").length, 1);
+  const rejected = concurrent.find((result) => result.status === "rejected");
+  assert.ok(rejected?.status === "rejected");
+  assert.ok(expectDomainCode("DUPLICATE_REPORT_PUBLICATION")(rejected.reason));
+  const state = await context.repository.read();
+  assert.equal(state.posts.filter((post) => post.id === "globally-shared-post").length, 1);
+  const losingInput = state.posts[0].reportId === firstInput.reportId ? secondInput : firstInput;
+  await assert.rejects(
+    context.service.publishReport(losingInput),
+    expectDomainCode("DUPLICATE_REPORT_PUBLICATION"),
+  );
+});
+
+test("publication timestamps cannot predate the report or exceed five minutes of server skew", async () => {
+  let stores = 0;
+  let receipts = 0;
+  const context = await submittedFixture({
+    now: () => new Date(DEFAULT_NOW),
+    contentStore: {
+      async putEncryptedEnvelope() { return { cid: "encrypted" }; },
+      async putPublicArtifact() { stores += 1; return { cid: "unused" }; },
+    },
+    publicationAnchorVerifier: {
+      async verifyReportPublished() { receipts += 1; return { status: "accepted" }; },
+    },
+  });
+  for (const publishedAt of [
+    "2026-07-28T23:59:59.999Z",
+    "2026-07-29T00:05:00.001Z",
+  ]) {
+    await assert.rejects(
+      context.service.publishReport(publicationInput({ publishedAt })),
+      expectDomainCode("MALFORMED_INPUT"),
+    );
+  }
+  assert.equal(stores, 0);
+  assert.equal(receipts, 0);
+  assert.equal((await context.repository.read()).posts.length, 0);
+  assert.deepEqual(await context.service.listFeed("hot"), []);
 });
 
 test("real feed ignores live repository signals until the latest finalized snapshot includes them", async () => {
@@ -468,6 +705,78 @@ test("real feed ignores live repository signals until the latest finalized snaps
   assert.deepEqual(
     [post.upvotes, post.downvotes, post.netVotes, post.supportScore, post.tipsOpen],
     [0, 0, 0, 0, true],
+  );
+});
+
+test("real publication retries and vote responses remain on the latest finalized totals", async () => {
+  let latest: SignedSignalBatchArtifact | null = null;
+  const context = await publishedFixture({
+    finalizedSignalReader: { async latest() { return latest; } },
+  });
+
+  const unfinalizedVote = await context.service.vote({
+    postId: context.post.id,
+    walletAddress: "0x999",
+    direction: "up",
+    intentId: "unfinalized-up",
+    signature: validWalletSignature,
+  });
+  assert.deepEqual(
+    [unfinalizedVote.upvotes, unfinalizedVote.downvotes, unfinalizedVote.netVotes],
+    [0, 0, 0],
+  );
+
+  const exactRetryBeforeFinalization = await context.service.publishReport({
+    reportId: context.report.id,
+    artifact: context.artifact,
+    artifactSha256: sha256Hex(context.artifact),
+    publicationTransactionHash: "0x222",
+  });
+  assert.deepEqual(
+    [exactRetryBeforeFinalization.upvotes, exactRetryBeforeFinalization.downvotes],
+    [0, 0],
+  );
+
+  latest = {
+    version: "canary-signed-signal-batch-v1",
+    batch: {
+      sequence: 0,
+      previousBatchSha256: null,
+      generatedAt: DEFAULT_NOW,
+      votes: [{
+        postId: context.post.id,
+        direction: "up",
+        intentId: "finalized-up",
+        walletAddress: "0x999",
+        signature: validWalletSignature,
+        chainId: "SN_SEPOLIA",
+        updatedAt: DEFAULT_NOW,
+      }],
+      tipAggregates: [],
+    },
+    attestation: validSignature,
+  };
+  const exactRetryAfterFinalization = await context.service.publishReport({
+    reportId: context.report.id,
+    artifact: context.artifact,
+    artifactSha256: sha256Hex(context.artifact),
+    publicationTransactionHash: "0x222",
+  });
+  assert.deepEqual(
+    [exactRetryAfterFinalization.upvotes, exactRetryAfterFinalization.downvotes],
+    [1, 0],
+  );
+
+  const changedButUnfinalized = await context.service.vote({
+    postId: context.post.id,
+    walletAddress: "0x999",
+    direction: "down",
+    intentId: "unfinalized-down",
+    signature: validWalletSignature,
+  });
+  assert.deepEqual(
+    [changedButUnfinalized.upvotes, changedButUnfinalized.downvotes, changedButUnfinalized.netVotes],
+    [1, 0, 1],
   );
 });
 
@@ -623,6 +932,7 @@ test("submission rejects an invalid authorship signature before persistence", as
 test("vote create, retry, direction change, and clear adjust aggregates exactly once", async () => {
   let verifiedIntent: Parameters<WalletVoteVerifier["verify"]>[0] | undefined;
   const { service, post } = await publishedFixture({
+    mode: "demo",
     walletVoteVerifier: {
       async verify(input) {
         verifiedIntent = input;
@@ -742,7 +1052,7 @@ test("verified vote inserts and updates persist defensively copied public proofs
 });
 
 test("an idempotent verified retry backfills and refreshes legacy vote proofs without changing aggregates", async () => {
-  const { repository, service, post } = await publishedFixture();
+  const { repository, service, post } = await publishedFixture({ mode: "demo" });
   await service.vote({
     postId: post.id,
     walletAddress: "0x999",

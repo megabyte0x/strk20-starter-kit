@@ -18,6 +18,7 @@ export interface PublicationRetry {
   readonly artifactSha256: string;
   readonly acceptedTransactionHash?: string;
   readonly pendingTransactionHash?: string;
+  readonly blockedReason?: "terminal_anchor" | "unknown_submission";
 }
 
 interface PublicationSources {
@@ -89,6 +90,17 @@ export async function executePublicationRetry<T>(
   | { ok: true; retry: PublicationRetry; value: T }
   | { ok: false; retry: PublicationRetry; error: unknown }
 > {
+  if (retry.blockedReason) {
+    return {
+      ok: false,
+      retry,
+      error: new Error(
+        retry.blockedReason === "terminal_anchor"
+          ? "The accepted transaction is not a canonical publication anchor and cannot be replaced."
+          : "The wallet submission outcome is unknown and must be reconciled before retrying.",
+      ),
+    };
+  }
   let next = retry;
   if (retry.artifact.confirmationKind === "chain" && !retry.acceptedTransactionHash) {
     if (!retry.pendingTransactionHash) {
@@ -98,6 +110,10 @@ export async function executePublicationRetry<T>(
       } catch (error) {
         const anchorFailed = error && typeof error === "object" && "code" in error &&
           error.code === "reverted";
+        const errorCode = error && typeof error === "object" && "code" in error &&
+          typeof error.code === "string"
+            ? error.code
+            : undefined;
         const transactionHash =
           error && typeof error === "object" && "transactionHash" in error &&
           typeof error.transactionHash === "string"
@@ -109,7 +125,9 @@ export async function executePublicationRetry<T>(
             ? markPublicationAnchorFailed(retry)
             : transactionHash
               ? { ...retry, pendingTransactionHash: transactionHash }
-              : retry,
+              : errorCode === "submission_unknown" || !errorCode
+                ? { ...retry, blockedReason: "unknown_submission" }
+                : retry,
           error,
         };
       }
@@ -127,8 +145,12 @@ export async function executePublicationRetry<T>(
       "publicationStatus" in value
       ? value.publicationStatus
       : undefined;
+    const publicationRetryable = value !== null && typeof value === "object" &&
+      "publicationRetryable" in value && value.publicationRetryable === true;
     if (publicationStatus === "failed") {
-      next = markPublicationAnchorFailed(next);
+      next = publicationRetryable
+        ? markPublicationAnchorFailed(next)
+        : { ...next, blockedReason: "terminal_anchor" };
     } else if (publicationStatus === "anchored" && next.pendingTransactionHash) {
       next = {
         artifact: next.artifact,

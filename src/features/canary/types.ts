@@ -115,6 +115,7 @@ export interface PublicPost {
   hotRank: number;
   token: TokenConfig;
   publicationStatus: "pending" | "anchored" | "failed" | "demo";
+  publicationRetryable?: boolean;
 }
 
 export interface Challenge {

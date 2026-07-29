@@ -118,6 +118,7 @@ export interface PostRecord {
   releaseArtifactSha256?: string;
   anchorTransactionHash?: string;
   publicationStatus?: "pending" | "anchored" | "failed" | "demo";
+  publicationFailureKind?: "retryable" | "terminal";
 }
 
 export interface VoteRecord {
@@ -233,4 +234,5 @@ export interface PublicPostDto {
   hotScore: number;
   tipsOpen: boolean;
   publicationStatus: "pending" | "anchored" | "failed" | "demo";
+  publicationRetryable?: boolean;
 }

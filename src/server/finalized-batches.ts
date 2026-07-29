@@ -657,13 +657,21 @@ export class LazyVerifiedFinalizedSignalReader implements FinalizedSignalReader 
   ) {}
 
   async latest(): Promise<SignedSignalBatchArtifact | null> {
-    this.storePromise ??= this.readOperatorAttestationPublicKey().then(
+    const initialization = this.storePromise ?? this.readOperatorAttestationPublicKey().then(
       (publicKey) => new FileFinalizedBatchStore(
         this.dataDirectory,
         this.helperAddress,
         publicKey,
       ),
     );
-    return (await this.storePromise).latest();
+    this.storePromise = initialization;
+    let store: FileFinalizedBatchStore;
+    try {
+      store = await initialization;
+    } catch (error) {
+      if (this.storePromise === initialization) this.storePromise = undefined;
+      throw error;
+    }
+    return store.latest();
   }
 }

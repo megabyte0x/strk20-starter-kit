@@ -159,7 +159,10 @@ test("a known pending transaction is server-rechecked without a second wallet su
       walletCalls += 1;
       return "0xshould-not-run";
     },
-    publish: async () => ({ publicationStatus: "failed" as const }),
+    publish: async () => ({
+      publicationStatus: "failed" as const,
+      publicationRetryable: true,
+    }),
   });
   assert.equal(failed.ok, true);
   assert.equal(failed.retry.pendingTransactionHash, undefined);
@@ -205,4 +208,96 @@ test("a wallet-confirmed reverted anchor permits resubmission without changing t
   assert.equal(reverted.ok, false);
   assert.equal(reverted.retry.pendingTransactionHash, undefined);
   assert.equal(reverted.retry.artifact, retry.artifact);
+});
+
+test("a terminal server anchor failure retains its transaction and never requests another wallet action", async () => {
+  const retry = await createPublicationRetry({
+    reportId: "report-1",
+    organizationId: "org-1",
+    reportHash: "0x123",
+    authorPublicKey: "0x456",
+    releaseSignature: { r: "0x1", s: "0x2" },
+    confirmationKind: "chain",
+    publicPackage: { title: "Released", summary: "Summary", body: "Body", evidence: [] },
+  });
+  let walletCalls = 0;
+  let postCalls = 0;
+  const first = await executePublicationRetry(retry, {
+    anchor: async () => { walletCalls += 1; return "0xterminal"; },
+    publish: async () => {
+      postCalls += 1;
+      return { publicationStatus: "failed" as const, publicationRetryable: false };
+    },
+  });
+  assert.equal(first.ok, true);
+  assert.equal(first.retry.blockedReason, "terminal_anchor");
+  assert.equal(first.retry.acceptedTransactionHash, "0xterminal");
+
+  const second = await executePublicationRetry(first.retry, {
+    anchor: async () => { walletCalls += 1; return "0xmust-not-run"; },
+    publish: async () => { postCalls += 1; return { publicationStatus: "anchored" as const }; },
+  });
+  assert.equal(second.ok, false);
+  assert.equal(walletCalls, 1);
+  assert.equal(postCalls, 1);
+});
+
+test("an ambiguous wallet failure without a transaction hash blocks resubmission", async () => {
+  const retry = await createPublicationRetry({
+    reportId: "report-1",
+    organizationId: "org-1",
+    reportHash: "0x123",
+    authorPublicKey: "0x456",
+    releaseSignature: { r: "0x1", s: "0x2" },
+    confirmationKind: "chain",
+    publicPackage: { title: "Released", summary: "Summary", body: "Body", evidence: [] },
+  });
+  let walletCalls = 0;
+  const first = await executePublicationRetry(retry, {
+    anchor: async () => {
+      walletCalls += 1;
+      throw Object.assign(new Error("wallet response channel closed"), {
+        code: "submission_unknown",
+      });
+    },
+    publish: async () => { throw new Error("must not publish without a hash"); },
+  });
+  assert.equal(first.ok, false);
+  assert.equal(first.retry.blockedReason, "unknown_submission");
+
+  const second = await executePublicationRetry(first.retry, {
+    anchor: async () => { walletCalls += 1; return "0xmust-not-run"; },
+    publish: async () => ({ publicationStatus: "anchored" as const }),
+  });
+  assert.equal(second.ok, false);
+  assert.equal(walletCalls, 1);
+});
+
+test("a known preflight failure may retry after wallet configuration is corrected", async () => {
+  const retry = await createPublicationRetry({
+    reportId: "report-1",
+    organizationId: "org-1",
+    reportHash: "0x123",
+    authorPublicKey: "0x456",
+    releaseSignature: { r: "0x1", s: "0x2" },
+    confirmationKind: "chain",
+    publicPackage: { title: "Released", summary: "Summary", body: "Body", evidence: [] },
+  });
+  let walletCalls = 0;
+  const preflight = await executePublicationRetry(retry, {
+    anchor: async () => {
+      walletCalls += 1;
+      throw Object.assign(new Error("connect wallet"), { code: "known_not_submitted" });
+    },
+    publish: async () => { throw new Error("must not publish without a hash"); },
+  });
+  assert.equal(preflight.ok, false);
+  assert.equal(preflight.retry.blockedReason, undefined);
+
+  const corrected = await executePublicationRetry(preflight.retry, {
+    anchor: async () => { walletCalls += 1; return "0xabc"; },
+    publish: async () => ({ publicationStatus: "anchored" as const }),
+  });
+  assert.equal(corrected.ok, true);
+  assert.equal(walletCalls, 2);
 });

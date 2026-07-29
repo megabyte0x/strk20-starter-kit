@@ -96,6 +96,10 @@ function randomId(prefix: string) {
   return `${prefix}-${crypto.randomUUID()}`;
 }
 
+function publicationPreflightError(message: string): Error & { code: "known_not_submitted" } {
+  return Object.assign(new Error(message), { code: "known_not_submitted" as const });
+}
+
 function short(value: string, head = 7, tail = 5) {
   if (!value) return "—";
   return value.length <= head + tail + 1 ? value : `${value.slice(0, head)}…${value.slice(-tail)}`;
@@ -617,10 +621,12 @@ export default function CanaryApp() {
       const result = await executePublicationRetry(retry, {
         anchor: async (candidate) => {
           if (!walletAccount || !walletAddress) {
-            throw new Error("Connect a Wallet API 0.10+ account before publishing on-chain.");
+            throw publicationPreflightError(
+              "Connect a Wallet API 0.10+ account before publishing on-chain.",
+            );
           }
           if (!canaryPublicationHelperAddress) {
-            throw new Error("Publication helper is not configured.");
+            throw publicationPreflightError("Publication helper is not configured.");
           }
           setFlow((current) => transition(current, {
             type: "start",
@@ -673,7 +679,9 @@ export default function CanaryApp() {
       if (post.publicationStatus === "failed") {
         setFlow((current) => transition(current, {
           type: "fail",
-          message: "The publication anchor failed. Retry will reuse the same artifact and request a new transaction.",
+          message: post.publicationRetryable
+            ? "The publication transaction was rejected or reverted. Retry will reuse the same artifact and request a new transaction."
+            : "The accepted transaction is not a canonical publication anchor. It cannot be replaced; reconcile the configured helper and receipt.",
         }));
         return;
       }
