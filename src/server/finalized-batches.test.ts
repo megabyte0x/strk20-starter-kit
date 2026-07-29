@@ -149,30 +149,31 @@ test("latest returns only atomically finalized artifacts and round-trips normali
   const digest = sha256Hex(first);
   const [high, low] = feltPairFromSha256Hex(digest);
   const store = finalizedStore(directory, "0X0000000000000ABC");
+  const expectedRecord = {
+    artifact: first,
+    artifactSha256: digest,
+    artifactCid: cidV1FromSha256Hex(digest),
+    transactionHash: "0xdd",
+    helperAddress: "0xabc",
+    event: {
+      emitter: "0xabc",
+      sequence: "0x0",
+      batchSha256High: `0x${BigInt(high).toString(16)}`,
+      batchSha256Low: `0x${BigInt(low).toString(16)}`,
+      previousBatchSha256High: "0x0",
+      previousBatchSha256Low: "0x0",
+    },
+  };
 
   assert.equal(await store.latest(), null);
+  assert.equal(await store.latestRecord(), null);
   await store.finalize(finalizeInput(first));
   assert.deepEqual(await store.latest(), first);
+  assert.deepEqual(await store.latestRecord(), expectedRecord);
 
   assert.deepEqual(await readLedger(directory), {
     version: "canary-finalized-signal-ledger-v1",
-    entries: [
-      {
-        artifact: first,
-        artifactSha256: digest,
-        artifactCid: cidV1FromSha256Hex(digest),
-        transactionHash: "0xdd",
-        helperAddress: "0xabc",
-        event: {
-          emitter: "0xabc",
-          sequence: "0x0",
-          batchSha256High: `0x${BigInt(high).toString(16)}`,
-          batchSha256Low: `0x${BigInt(low).toString(16)}`,
-          previousBatchSha256High: "0x0",
-          previousBatchSha256Low: "0x0",
-        },
-      },
-    ],
+    entries: [expectedRecord],
   });
   assert.deepEqual(await readdir(path.join(directory, "batches")), ["finalized.json"]);
 });

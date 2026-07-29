@@ -64,6 +64,11 @@ export interface SubmittedSignalBatchRecord {
   transactionHash: string;
 }
 
+export interface FinalizedSignalBatchEvidence {
+  artifact: SignedSignalBatchArtifact;
+  transactionHash: StarkFeltInput;
+}
+
 export interface SignalBatchAnchorCall {
   contractAddress: string;
   entrypoint: "anchor_batch";
@@ -312,10 +317,15 @@ export class FileSignalBatchStageStore {
   }
 
   async clearFinalizedSubmittedTransaction(
-    finalizedArtifactInput: SignedSignalBatchArtifact | null,
+    finalizedInput: FinalizedSignalBatchEvidence | null,
   ): Promise<void> {
-    if (finalizedArtifactInput === null) return;
-    const finalizedArtifact = snapshotArtifact(finalizedArtifactInput);
+    if (finalizedInput === null) return;
+    const finalizedArtifact = snapshotArtifact(finalizedInput.artifact);
+    const finalizedTransactionHash = normalizedFelt(
+      finalizedInput.transactionHash,
+      "finalized transaction hash",
+      { nonzero: true },
+    );
     const sequence = finalizedArtifact.batch.sequence;
     const stage = await this.readStage(this.pathForSequence(sequence), sequence, undefined);
     if (stage === null) {
@@ -335,6 +345,9 @@ export class FileSignalBatchStageStore {
     }
     const submitted = await this.loadSubmittedTransaction(stage);
     if (submitted === null) return;
+    if (submitted.transactionHash !== finalizedTransactionHash) {
+      throw new Error("Refusing to clear a different finalized transaction");
+    }
     await this.clearSubmittedTransaction(stage, submitted.transactionHash);
   }
 

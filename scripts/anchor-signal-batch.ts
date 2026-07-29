@@ -301,10 +301,10 @@ export async function reconcileSubmittedTransaction(
     hashMatches = false;
   }
   const finality = typeof candidate?.finality_status === "string"
-    ? candidate.finality_status.toUpperCase()
+    ? candidate.finality_status
     : undefined;
   const execution = typeof candidate?.execution_status === "string"
-    ? candidate.execution_status.toUpperCase()
+    ? candidate.execution_status
     : undefined;
   if (
     hashMatches &&
@@ -370,13 +370,14 @@ export async function anchorSignalBatch(
     helperAddress,
     operatorPublicKey,
   );
-  const previous = await finalizedStore.latest();
+  const previousRecord = await finalizedStore.latestRecord();
+  const previous = previousRecord?.artifact ?? null;
   const stageStore = new FileSignalBatchStageStore(
     dataDirectory,
     helperAddress,
     operatorPublicKey,
   );
-  await stageStore.clearFinalizedSubmittedTransaction(previous);
+  await stageStore.clearFinalizedSubmittedTransaction(previousRecord);
   const { stage } = await prepareStage({
     dataDirectory,
     stageStore,

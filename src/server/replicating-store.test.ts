@@ -536,6 +536,74 @@ test("a live ledger lock times out without mutation and a stale dead-owner lock 
   await assert.rejects(access(staleLock), { code: "ENOENT" });
 });
 
+test("publishes a complete canonical lock atomically while orphan install directories remain inert", async () => {
+  const directory = await makeDirectory();
+  const lockDirectory = path.join(directory, "replication.json.lock");
+  const orphanInstall = `${lockDirectory}.orphan.pending`;
+  const target = path.join(directory, "replication.json");
+  await mkdir(orphanInstall, { recursive: true });
+  let observedCompleteLock = false;
+  const lockOptions = { timeoutMs: 80, pollMs: 5, staleMs: 0 };
+  const store = new (
+    ReplicatingContentStore as unknown as new (
+      root: string,
+      target: ReplicationTarget,
+      now?: () => Date,
+      options?: typeof lockOptions & { afterLockPublish?: () => Promise<void> },
+    ) => ReplicatingContentStore
+  )(
+    directory,
+    targetFrom(async (bytes) => ({ cid: rawCid(bytes) })),
+    undefined,
+    {
+      ...lockOptions,
+      afterLockPublish: async () => {
+        assert.deepEqual(await readdir(lockDirectory), ["owner.json"]);
+        const owner = JSON.parse(
+          await readFile(path.join(lockDirectory, "owner.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal(owner.version, "canary-replication-ledger-lock-v1");
+        assert.equal(owner.pid, process.pid);
+        assert.equal(owner.target, target);
+        assert.equal(typeof owner.ownerId, "string");
+        observedCompleteLock = true;
+      },
+    },
+  );
+
+  assert.equal((await store.putPublicArtifact(REPORT)).replication, "replicated");
+  assert.equal(observedCompleteLock, true);
+  assert.deepEqual(await readdir(orphanInstall), []);
+  await assert.rejects(access(lockDirectory), { code: "ENOENT" });
+});
+
+test("a legacy empty canonical lock fails closed without consuming orphan install directories", async () => {
+  const directory = await makeDirectory();
+  const lockDirectory = path.join(directory, "replication.json.lock");
+  const orphanInstall = `${lockDirectory}.orphan.pending`;
+  await mkdir(lockDirectory, { recursive: true });
+  await mkdir(orphanInstall, { recursive: true });
+  const lockOptions = { timeoutMs: 30, pollMs: 5, staleMs: 0 };
+  const store = new (
+    ReplicatingContentStore as unknown as new (
+      root: string,
+      target: ReplicationTarget,
+      now?: () => Date,
+      options?: typeof lockOptions,
+    ) => ReplicatingContentStore
+  )(
+    directory,
+    targetFrom(async (bytes) => ({ cid: rawCid(bytes) })),
+    undefined,
+    lockOptions,
+  );
+
+  await assert.rejects(store.putPublicArtifact(REPORT), /lock.*timed out/i);
+  assert.deepEqual(await readdir(lockDirectory), []);
+  assert.deepEqual(await readdir(orphanInstall), []);
+  await assert.rejects(access(path.join(directory, "replication.json")), { code: "ENOENT" });
+});
+
 test("an existing tombstone prevents stale authorization from moving a replacement live lock", async () => {
   const directory = await makeDirectory();
   const lockDirectory = path.join(directory, "replication.json.lock");

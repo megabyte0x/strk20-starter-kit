@@ -168,6 +168,18 @@ test("malformed submitted receipt statuses and hashes remain ambiguous", async (
       execution_status: "REJECTED",
       events: [],
     },
+    {
+      transaction_hash: "0xdd",
+      finality_status: "accepted_on_l2",
+      execution_status: "REVERTED",
+      events: [],
+    },
+    {
+      transaction_hash: "0xdd",
+      finality_status: "ACCEPTED_ON_L2",
+      execution_status: "reverted",
+      events: [],
+    },
   ]) {
     await assert.rejects(
       operator.reconcileSubmittedTransaction(

@@ -557,9 +557,13 @@ export class FileFinalizedBatchStore implements FinalizedSignalReader {
   }
 
   latest(): Promise<SignedSignalBatchArtifact | null> {
+    return this.latestRecord().then((record) => record?.artifact ?? null);
+  }
+
+  latestRecord(): Promise<FinalizedSignalBatchRecord | null> {
     return this.serialized(async () => {
       const ledger = await this.readLedger();
-      return ledger.entries.at(-1)?.artifact ?? null;
+      return ledger.entries.at(-1) ?? null;
     });
   }
 

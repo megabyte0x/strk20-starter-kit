@@ -538,18 +538,33 @@ test("restart clears only an exact prior-sequence journal already finalized loca
   await store.recordSubmittedTransaction(stage, "0xdd");
 
   const restarted = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
-  await restarted.clearFinalizedSubmittedTransaction(artifact);
+  await restarted.clearFinalizedSubmittedTransaction({
+    artifact,
+    transactionHash: "0xdd",
+  });
   await assert.rejects(access(submittedPath(directory, 0)), { code: "ENOENT" });
   assert.equal(await readFile(stagedPath(directory, 0), "utf8"), canonicalJson(stage));
 
   await store.recordSubmittedTransaction(stage, "0xee");
   const journalPath = submittedPath(directory, 0);
+  await assert.rejects(
+    restarted.clearFinalizedSubmittedTransaction({
+      artifact,
+      transactionHash: "0xdd",
+    }),
+    /different finalized transaction/i,
+  );
+  assert.equal((await store.loadSubmittedTransaction(stage))?.transactionHash, "0xee");
+
   const differentFinalizedArtifact = signSignalBatch(
     assembleSignalBatch(state(), null, "2026-07-28T13:06:00.000Z"),
     OPERATOR_PRIVATE_KEY,
   );
   await assert.rejects(
-    restarted.clearFinalizedSubmittedTransaction(differentFinalizedArtifact),
+    restarted.clearFinalizedSubmittedTransaction({
+      artifact: differentFinalizedArtifact,
+      transactionHash: "0xee",
+    }),
     /different finalized batch/i,
   );
   assert.equal((await store.loadSubmittedTransaction(stage))?.transactionHash, "0xee");
@@ -558,7 +573,10 @@ test("restart clears only an exact prior-sequence journal already finalized loca
   corrupt.artifactSha256 = `0x${"ff".repeat(32)}`;
   await writeFile(journalPath, canonicalJson(corrupt));
   await assert.rejects(
-    restarted.clearFinalizedSubmittedTransaction(artifact),
+    restarted.clearFinalizedSubmittedTransaction({
+      artifact,
+      transactionHash: "0xee",
+    }),
     /malformed submitted signal batch transaction/i,
   );
   assert.equal(await readFile(journalPath, "utf8"), canonicalJson(corrupt));

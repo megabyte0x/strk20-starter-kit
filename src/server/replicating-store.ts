@@ -40,6 +40,7 @@ interface ReplicationLedgerLockOptions {
   pollMs: number;
   staleMs: number;
   beforeStaleTakeover?: () => Promise<void>;
+  afterLockPublish?: () => Promise<void>;
 }
 
 interface ReplicationLedgerLockOwner {
@@ -360,20 +361,11 @@ export class ReplicatingContentStore implements ContentStore {
       target: this.ledgerPath,
       acquiredAt: new Date().toISOString(),
     };
-    const ownerPath = path.join(this.lockDirectory, "owner.json");
     const deadline = Date.now() + this.lockOptions.timeoutMs;
     for (;;) {
-      try {
-        await mkdir(this.lockDirectory);
-        try {
-          await writeFile(ownerPath, JSON.stringify(owner), { encoding: "utf8", flag: "wx" });
-        } catch (error) {
-          await rm(this.lockDirectory, { recursive: true, force: true }).catch(() => undefined);
-          throw error;
-        }
+      if (await this.tryPublishLedgerLock(owner)) {
+        await this.lockOptions.afterLockPublish?.();
         return this.lockRelease(owner, this.lockDirectory);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
 
       if (await this.reclaimStaleLock()) continue;
@@ -381,6 +373,34 @@ export class ReplicatingContentStore implements ContentStore {
         throw new Error("Replication ledger lock timed out");
       }
       await delay(Math.min(this.lockOptions.pollMs, Math.max(1, deadline - Date.now())));
+    }
+  }
+
+  private async tryPublishLedgerLock(owner: ReplicationLedgerLockOwner): Promise<boolean> {
+    const pendingDirectory = `${this.lockDirectory}.${process.pid}.${randomUUID()}.pending`;
+    await mkdir(pendingDirectory);
+    try {
+      await writeFile(
+        path.join(pendingDirectory, "owner.json"),
+        JSON.stringify(owner),
+        { encoding: "utf8", mode: 0o600, flag: "wx" },
+      );
+      try {
+        await stat(this.lockDirectory);
+        return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      try {
+        await rename(pendingDirectory, this.lockDirectory);
+        return true;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "EEXIST" || code === "ENOTEMPTY") return false;
+        throw error;
+      }
+    } finally {
+      await rm(pendingDirectory, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
