@@ -93,12 +93,24 @@ test("publication client posts the complete immutable artifact, digest, and tran
         hotScore: 1,
         tipsOpen: true,
         publicationStatus: "anchored",
+        releasedArtifactCid: "bafkrei-public-artifact",
+        anchor: {
+          transactionHash: "0xabc",
+          replication: "replicated",
+          verification: "anchored",
+        },
       }), { status: 201, headers: { "content-type": "application/json" } });
     }) as typeof fetch;
 
     const post = await canaryApi.publishReport("report-1", payload);
     assert.equal(post.id, "post-1");
     assert.equal(post.publicationStatus, "anchored");
+    assert.equal(post.releasedArtifactCid, "bafkrei-public-artifact");
+    assert.deepEqual(post.anchor, {
+      transactionHash: "0xabc",
+      replication: "replicated",
+      verification: "anchored",
+    });
   } finally {
     globalThis.fetch = originalFetch;
   }

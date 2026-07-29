@@ -31,7 +31,7 @@ export class LocalContentAddressedStore implements ContentStore {
 
   async putPublicArtifact(
     artifact: ReleasedReportArtifact | SignedSignalBatchArtifact,
-  ): Promise<{ cid: string }> {
+  ): Promise<{ cid: string; replication: "local" }> {
     if (
       !isReleasedReportArtifactStructure(artifact) &&
       !isSignedSignalBatchArtifactStructure(artifact)
@@ -41,7 +41,7 @@ export class LocalContentAddressedStore implements ContentStore {
     const bytes = canonicalBytes(artifact);
     const digest = sha256HexBytes(bytes);
     await this.putBytes("public", digest, bytes);
-    return { cid: cidV1FromSha256Hex(digest) };
+    return { cid: cidV1FromSha256Hex(digest), replication: "local" };
   }
 
   private async putBytes(

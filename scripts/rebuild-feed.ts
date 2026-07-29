@@ -119,6 +119,7 @@ export function parseRebuildFeedArgs(argv: readonly string[]): RebuildFeedOption
 
 interface RpcEvent {
   fromAddress: string;
+  transactionHash?: string;
   keys: string[];
   data: string[];
 }
@@ -131,6 +132,12 @@ function parseRpcEvent(value: unknown, helperAddress: string): RpcEvent {
   const fromAddress = normalizedFelt(event.from_address, "RPC_EVENT_EMITTER", true);
   if (event.from_address !== fromAddress) throw new Error("NONCANONICAL_RPC_EVENT_FELT");
   if (fromAddress !== helperAddress) throw new Error("RPC_EVENT_HELPER_MISMATCH");
+  const transactionHash = event.transaction_hash === undefined
+    ? undefined
+    : normalizedFelt(event.transaction_hash, "RPC_EVENT_TRANSACTION_HASH", true);
+  if (event.transaction_hash !== undefined && event.transaction_hash !== transactionHash) {
+    throw new Error("NONCANONICAL_RPC_EVENT_FELT");
+  }
   const keys = event.keys.map((part, index) => {
     const normalized = normalizedFelt(part, `RPC_EVENT_KEY_${index}`);
     if (part !== normalized) throw new Error("NONCANONICAL_RPC_EVENT_FELT");
@@ -141,7 +148,7 @@ function parseRpcEvent(value: unknown, helperAddress: string): RpcEvent {
     if (part !== normalized) throw new Error("NONCANONICAL_RPC_EVENT_FELT");
     return normalized;
   });
-  return { fromAddress, keys, data };
+  return { fromAddress, transactionHash, keys, data };
 }
 
 async function allEvents(
@@ -210,12 +217,14 @@ export async function collectRebuildChainData(
     if (
       event.keys.length !== 2 ||
       event.data.length !== 3 ||
+      event.transactionHash === undefined ||
       event.keys[0] !== REPORT_PUBLISHED_SELECTOR
     ) {
       throw new Error("MALFORMED_REPORT_PUBLISHED_EVENT");
     }
     return {
       emitter: event.fromAddress,
+      transactionHash: event.transactionHash,
       reportIdHash: event.keys[1],
       artifactSha256High: event.data[0],
       artifactSha256Low: event.data[1],

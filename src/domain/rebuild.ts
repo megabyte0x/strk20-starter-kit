@@ -24,6 +24,7 @@ export type FeltInput = string | number | bigint;
 
 export interface ReportPublishedEventInput {
   emitter: FeltInput;
+  transactionHash: FeltInput;
   reportIdHash: FeltInput;
   artifactSha256High: FeltInput;
   artifactSha256Low: FeltInput;
@@ -158,6 +159,7 @@ async function readExactJsonArtifact(
 }
 
 interface NormalizedReportEvent {
+  transactionHash: string;
   reportIdHash: bigint;
   artifactSha256: string;
   authorPublicKeyHash: bigint;
@@ -182,6 +184,10 @@ function normalizeReportEvents(
     }
     seen.add(key);
     return {
+      transactionHash: `0x${normalizeNonzeroFelt(
+        event.transactionHash,
+        `reportEvents[${index}].transactionHash`,
+      ).toString(16)}`,
       reportIdHash,
       artifactSha256: digestFromPair(
         event.artifactSha256High,
@@ -201,8 +207,16 @@ function normalizeReportEvents(
 async function rebuildReports(
   events: readonly NormalizedReportEvent[],
   fetchArtifactBytes: (cid: string) => Promise<Uint8Array>,
-): Promise<ReleasedReportArtifact[]> {
-  const artifacts: ReleasedReportArtifact[] = [];
+): Promise<Array<{
+  artifact: ReleasedReportArtifact;
+  releasedArtifactCid: string;
+  transactionHash: string;
+}>> {
+  const artifacts: Array<{
+    artifact: ReleasedReportArtifact;
+    releasedArtifactCid: string;
+    transactionHash: string;
+  }> = [];
   const postIds = new Set<string>();
   for (const event of events) {
     const parsed = await readExactJsonArtifact(
@@ -223,7 +237,11 @@ async function rebuildReports(
     }
     if (postIds.has(parsed.postId)) fail("DUPLICATE_POST_ID", parsed.postId);
     postIds.add(parsed.postId);
-    artifacts.push(parsed);
+    artifacts.push({
+      artifact: parsed,
+      releasedArtifactCid: cidV1FromSha256Hex(event.artifactSha256),
+      transactionHash: event.transactionHash,
+    });
   }
   return artifacts;
 }
@@ -375,13 +393,13 @@ export async function rebuildVerifiedFeed(
   const batches = await rebuildBatches(
     batchEvents,
     operatorPublicKey,
-    new Set(artifacts.map((artifact) => artifact.postId)),
+    new Set(artifacts.map(({ artifact }) => artifact.postId)),
     input.fetchArtifactBytes,
     input.verifyWalletVote,
   );
   const latestBatch = batches.at(-1)?.batch;
 
-  const posts = artifacts.map<PublicPostDto>((artifact) => {
+  const posts = artifacts.map<PublicPostDto>(({ artifact, releasedArtifactCid, transactionHash }) => {
     const votes = latestBatch?.votes.filter((vote) => vote.postId === artifact.postId) ?? [];
     const upvotes = votes.filter((vote) => vote.direction === "up").length;
     const downvotes = votes.filter((vote) => vote.direction === "down").length;
@@ -402,6 +420,12 @@ export async function rebuildVerifiedFeed(
       hotScore: redditHot(supportScore, artifact.publishedAt),
       tipsOpen: aggregate?.tipsOpen ?? true,
       publicationStatus: "anchored",
+      releasedArtifactCid,
+      anchor: {
+        transactionHash,
+        replication: "replicated",
+        verification: "anchored",
+      },
     };
   });
   posts.sort((left, right) => input.sort === "new"

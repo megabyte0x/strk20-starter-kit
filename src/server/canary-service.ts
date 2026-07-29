@@ -115,6 +115,15 @@ function publicationFailureKind(
     : "terminal";
 }
 
+function mergeArtifactReplication(
+  current: PostRecord["releaseArtifactReplication"],
+  incoming: NonNullable<PostRecord["releaseArtifactReplication"]>,
+): NonNullable<PostRecord["releaseArtifactReplication"]> {
+  if (current === "replicated" || incoming === "replicated") return "replicated";
+  if (current === "failed" || incoming === "failed") return "failed";
+  return "local";
+}
+
 function exactPublicationCandidate(
   post: PostRecord,
   input: {
@@ -411,10 +420,13 @@ export class CanaryService {
           if (existing.anchorTransactionHash !== input.publicationTransactionHash) {
             throw duplicatePublication();
           }
+          const anchorAccepted =
+            existing.publicationStatus === "anchored" || existing.publicationStatus === "demo";
+          const retryFailedReplication =
+            anchorAccepted && existing.releaseArtifactReplication === "failed";
           return {
-            complete:
-              existing.publicationStatus === "anchored" ||
-              existing.publicationStatus === "demo",
+            complete: anchorAccepted && !retryFailedReplication,
+            anchorAccepted,
             postId: existing.id,
           };
         }
@@ -422,12 +434,12 @@ export class CanaryService {
           if (existing.anchorTransactionHash !== input.publicationTransactionHash) {
             throw duplicatePublication();
           }
-          return { complete: true, postId: existing.id };
+          return { complete: true, anchorAccepted: false, postId: existing.id };
         }
         existing.anchorTransactionHash = input.publicationTransactionHash;
         existing.publicationStatus = "pending";
         delete existing.publicationFailureKind;
-        return { complete: false, postId: existing.id };
+        return { complete: false, anchorAccepted: false, postId: existing.id };
       }
 
       if (publishedAt > reservationNow + PUBLICATION_CLOCK_SKEW_MS) {
@@ -455,27 +467,33 @@ export class CanaryService {
       current.postId = post.id;
       current.publishedAt = post.publishedAt;
       draft.posts.push(post);
-      return { complete: false, postId: post.id };
+      return { complete: false, anchorAccepted: false, postId: post.id };
     });
     if (reservation.complete) return this.projectMutationPost(reservation.postId);
 
-    const { cid } = await this.options.contentStore.putPublicArtifact(input.artifact);
+    const storedArtifact = await this.options.contentStore.putPublicArtifact(input.artifact);
+    const { cid } = storedArtifact;
     if (cid !== expectedCid) {
       throw new Error("Public artifact store returned a CID that does not match the reserved digest");
     }
+    const replication = storedArtifact.replication ?? "local";
     let publicationStatus: "pending" | "anchored" | "failed" | "demo" = "demo";
     let verification: PublicationAnchorVerification | undefined;
     if (this.options.availabilityConfig.mode === "real") {
-      verification = await this.options.publicationAnchorVerifier.verifyReportPublished({
-        transactionHash: input.publicationTransactionHash!,
-        helperAddress: this.options.availabilityConfig.publicationHelperAddress,
-        reportIdHash: feltForText(report.id),
-        artifactSha256: input.artifactSha256,
-        authorPublicKeyHash: feltForText(report.authorPublicKey),
-      });
-      publicationStatus = verification.status === "accepted"
-        ? "anchored"
-        : verification.status;
+      if (reservation.anchorAccepted) {
+        publicationStatus = "anchored";
+      } else {
+        verification = await this.options.publicationAnchorVerifier.verifyReportPublished({
+          transactionHash: input.publicationTransactionHash!,
+          helperAddress: this.options.availabilityConfig.publicationHelperAddress,
+          reportIdHash: feltForText(report.id),
+          artifactSha256: input.artifactSha256,
+          authorPublicKeyHash: feltForText(report.authorPublicKey),
+        });
+        publicationStatus = verification.status === "accepted"
+          ? "anchored"
+          : verification.status;
+      }
     }
 
     const postId = await this.options.repository.transaction((draft) => {
@@ -488,6 +506,10 @@ export class CanaryService {
       if (!exactPublicationCandidate(post, input, expectedCid)) {
         throw duplicatePublication();
       }
+      post.releaseArtifactReplication = mergeArtifactReplication(
+        post.releaseArtifactReplication,
+        replication,
+      );
       if (post.publicationStatus === "anchored" || post.publicationStatus === "demo") {
         return post.id;
       }
@@ -917,7 +939,7 @@ export class CanaryService {
       tips: state.tips,
       minimumTip: BigInt(organization.minimumTip),
     });
-    return {
+    const base = {
       id: post.id,
       reportId: post.reportId,
       organizationId: post.organizationId,
@@ -930,12 +952,32 @@ export class CanaryService {
       supportScore: Math.round(ranking.supportScore),
       hotScore: ranking.hotScore,
       tipsOpen: post.payoutState !== "closed",
-      publicationStatus: post.publicationStatus ??
-        (this.options.availabilityConfig.mode === "demo" ? "demo" : "pending"),
-      ...(post.publicationStatus === "failed"
-        ? { publicationRetryable: post.publicationFailureKind === "retryable" }
-        : {}),
     };
+    const publicationStatus = post.publicationStatus ??
+      (this.options.availabilityConfig.mode === "demo" ? "demo" : "pending");
+    if (publicationStatus === "demo") {
+      if (!post.releaseArtifactCid) throw new Error("Demo post artifact CID is missing");
+      return {
+        ...base,
+        publicationStatus,
+        releasedArtifactCid: post.releaseArtifactCid,
+        anchor: {
+          replication: post.releaseArtifactReplication ?? "local",
+          verification: "local-demo",
+        },
+      };
+    }
+    if (publicationStatus === "failed") {
+      return {
+        ...base,
+        publicationStatus,
+        publicationRetryable: post.publicationFailureKind === "retryable",
+      };
+    }
+    if (publicationStatus === "anchored") {
+      throw new Error("Anchored post cannot use the demo/live projection");
+    }
+    return { ...base, publicationStatus };
   }
 
   private async projectMutationPost(postId: string): Promise<PublicPostDto> {
@@ -962,7 +1004,7 @@ export class CanaryService {
     const aggregate = finalized?.batch.tipAggregates.find((row) => row.postId === post.id);
     const tipBoost = aggregate?.tipBoost ?? 0;
     const supportScore = netVotes + tipBoost;
-    return {
+    const base = {
       id: post.id,
       reportId: post.reportId,
       organizationId: post.organizationId,
@@ -975,11 +1017,34 @@ export class CanaryService {
       supportScore,
       hotScore: redditHot(supportScore, post.publishedAt),
       tipsOpen: aggregate?.tipsOpen ?? true,
-      publicationStatus: post.publicationStatus ?? "pending",
-      ...(post.publicationStatus === "failed"
-        ? { publicationRetryable: post.publicationFailureKind === "retryable" }
-        : {}),
     };
+    const publicationStatus = post.publicationStatus ?? "pending";
+    if (publicationStatus === "anchored") {
+      if (!post.releaseArtifactCid || !post.anchorTransactionHash) {
+        throw new Error("Anchored post verification evidence is missing");
+      }
+      return {
+        ...base,
+        publicationStatus,
+        releasedArtifactCid: post.releaseArtifactCid,
+        anchor: {
+          transactionHash: post.anchorTransactionHash,
+          replication: post.releaseArtifactReplication ?? "local",
+          verification: "anchored",
+        },
+      };
+    }
+    if (publicationStatus === "failed") {
+      return {
+        ...base,
+        publicationStatus,
+        publicationRetryable: post.publicationFailureKind === "retryable",
+      };
+    }
+    if (publicationStatus === "demo") {
+      throw new Error("Demo post cannot use the real finalized projection");
+    }
+    return { ...base, publicationStatus };
   }
 
   private walletId(walletAddress: string): string {

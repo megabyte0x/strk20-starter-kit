@@ -172,13 +172,32 @@ test("successful replication records the deterministic raw CIDv1", async () => {
 
   const localResult = await store.putPublicArtifact(REPORT);
 
-  assert.deepEqual(localResult, { cid });
+  assert.deepEqual(localResult, { cid, replication: "replicated" });
   assert.deepEqual((await readLedger(directory))[digest], {
     state: "replicated",
     attempts: 1,
     updatedAt: "2026-07-28T14:01:00.000Z",
     cid,
   });
+});
+
+test("an exact retry never downgrades an already replicated artifact", async () => {
+  const directory = await makeDirectory();
+  const bytes = canonicalBytes(REPORT);
+  let remoteCalls = 0;
+  const store = new ReplicatingContentStore(
+    directory,
+    targetFrom(async () => {
+      remoteCalls += 1;
+      if (remoteCalls > 1) throw new Error("unexpected retry");
+      return { cid: rawCid(bytes) };
+    }),
+    () => new Date("2026-07-28T14:01:00.000Z"),
+  );
+
+  assert.equal((await store.putPublicArtifact(REPORT)).replication, "replicated");
+  assert.equal((await store.putPublicArtifact(REPORT)).replication, "replicated");
+  assert.equal(remoteCalls, 1);
 });
 
 test("encrypted envelopes stay local only", async () => {
@@ -210,7 +229,10 @@ test("replication failure returns the durable local result and records failed", 
     () => new Date("2026-07-28T14:02:00.000Z"),
   );
 
-  assert.deepEqual(await store.putPublicArtifact(REPORT), { cid: rawCid(bytes) });
+  assert.deepEqual(await store.putPublicArtifact(REPORT), {
+    cid: rawCid(bytes),
+    replication: "failed",
+  });
   assert.deepEqual(await localArtifactBytes(directory, REPORT), bytes);
   assert.deepEqual((await readLedger(directory))[digest], {
     state: "failed",

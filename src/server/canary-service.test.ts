@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
 import { sha256Hex } from "@/domain/canonical";
+import { cidV1FromSha256Hex } from "@/domain/cid";
 import { DomainError } from "@/domain/errors";
 import { buildReleasedReportArtifact } from "@/domain/availability";
 import type {
@@ -156,6 +157,68 @@ async function publishedFixture(options: Parameters<typeof fixture>[0] = {}) {
   });
   return { ...context, post, artifact };
 }
+
+test("real feed and direct post expose persisted anchored artifact provenance", async () => {
+  const context = await publishedFixture();
+  const expectedCid = cidV1FromSha256Hex(sha256Hex(context.artifact));
+  const state = await context.repository.read();
+
+  assert.equal(context.post.releasedArtifactCid, expectedCid);
+  assert.equal(state.posts[0].releaseArtifactCid, expectedCid);
+  assert.equal(state.posts[0].releaseArtifactReplication, "local");
+  assert.deepEqual(context.post.anchor, {
+    transactionHash: "0x222",
+    replication: "local",
+    verification: "anchored",
+  });
+  assert.deepEqual((await context.service.listFeed())[0].anchor, context.post.anchor);
+  assert.deepEqual(
+    (await context.service.getPublicPost(context.post.id)).anchor,
+    context.post.anchor,
+  );
+});
+
+test("an exact publication retry upgrades failed replication without changing the accepted anchor", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "canary-replication-provenance-"));
+  temporaryDirectories.push(directory);
+  const local = new LocalContentAddressedStore(path.join(directory, "cas"));
+  let writes = 0;
+  let verifierCalls = 0;
+  const contentStore: ContentStore = {
+    putEncryptedEnvelope: (envelope) => local.putEncryptedEnvelope(envelope),
+    async putPublicArtifact(artifact) {
+      writes += 1;
+      const stored = await local.putPublicArtifact(artifact);
+      return {
+        cid: stored.cid,
+        replication: writes === 1 ? "failed" as const : "replicated" as const,
+      };
+    },
+  };
+  const context = await submittedFixture({
+    contentStore,
+    publicationAnchorVerifier: {
+      async verifyReportPublished() {
+        verifierCalls += 1;
+        return { status: "accepted" };
+      },
+    },
+  });
+  const input = publicationInput();
+
+  const first = await context.service.publishReport(input);
+  assert.equal(first.publicationStatus, "anchored");
+  assert.equal(first.anchor.replication, "failed");
+  const retried = await context.service.publishReport(input);
+
+  assert.equal(retried.publicationStatus, "anchored");
+  assert.equal(retried.anchor.replication, "replicated");
+  assert.equal(retried.anchor.transactionHash, first.anchor.transactionHash);
+  assert.equal(retried.releasedArtifactCid, first.releasedArtifactCid);
+  assert.equal((await context.repository.read()).posts[0].releaseArtifactReplication, "replicated");
+  assert.equal(writes, 2);
+  assert.equal(verifierCalls, 1);
+});
 
 function expectDomainCode(code: DomainError["code"]) {
   return (error: unknown) => error instanceof DomainError && error.code === code;
@@ -771,7 +834,7 @@ test("real publication retries and vote responses remain on the latest finalized
   );
 });
 
-test("demo feed stores the artifact locally, uses live signals, and labels it non-verifiable", async () => {
+test("demo feed exposes local artifact provenance without a chain transaction", async () => {
   let verifierCalls = 0;
   const context = await publishedFixture({
     mode: "demo",
@@ -796,6 +859,12 @@ test("demo feed stores the artifact locally, uses live signals, and labels it no
   assert.equal(post.publicationStatus, "demo");
   assert.equal(post.confirmationKind, "demo");
   assert.equal(post.upvotes, 1);
+  assert.equal(post.releasedArtifactCid, cidV1FromSha256Hex(sha256Hex(context.artifact)));
+  assert.deepEqual(post.anchor, {
+    replication: "local",
+    verification: "local-demo",
+  });
+  assert.equal("transactionHash" in post.anchor, false);
   assert.equal(verifierCalls, 0);
   assert.equal((await context.repository.read()).posts[0].releaseArtifact?.version, "canary-released-report-v1");
 });
@@ -814,6 +883,9 @@ test("reader feed supports deterministic New ordering and a direct redacted post
         evidence: [],
       },
       publicPackageCid: "sha256-public-newer",
+      releaseArtifactCid: "bafkrei-newer",
+      releaseArtifactReplication: "local",
+      anchorTransactionHash: "0x223",
       publishedAt: new Date(Date.parse(post.publishedAt) + 60_000).toISOString(),
       confirmationKind: "chain",
       payoutState: "open",
@@ -1267,7 +1339,6 @@ test("public DTOs redact voter, tip, payout, destination, and secret fields", as
     '"intentId"',
     '"signature"',
     '"chainId"',
-    "transactionHash",
     "claimToken",
     "rewardAddress",
     "0x777",

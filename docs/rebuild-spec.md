@@ -216,6 +216,10 @@ Reject malformed pages, events from another emitter, wrong selectors, extra or
 missing fields, out-of-range values, duplicate batch sequences, sequence gaps,
 or noncanonical batch event numbers.
 
+Preserve each accepted `ReportPublished` event's canonical nonzero
+`transaction_hash`. It is public provenance for the report anchor and is not
+part of the artifact digest or author-signature payload.
+
 ## Publication domain and report verification
 
 The publication domain string is exactly:
@@ -464,8 +468,20 @@ interface PublicPostDto {
   hotScore: number;
   tipsOpen: boolean;
   publicationStatus: "anchored";
+  releasedArtifactCid: string;
+  anchor: {
+    transactionHash: string;
+    replication: "replicated";
+    verification: "anchored";
+  };
 }
 ```
+
+`releasedArtifactCid` is the raw CIDv1 derived from the verified report-event
+digest. The reference rebuild labels replication `replicated` because that
+invocation retrieved and verified the exact artifact bytes from its configured
+IPFS gateway. `anchor.transactionHash` is the preserved report-event transaction
+hash; no repository transaction metadata is consulted.
 
 Do not perform an organization-name or minimum-tip lookup. Those values are not
 part of the event-and-artifact rebuild boundary.

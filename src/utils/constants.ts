@@ -61,6 +61,7 @@ export const canaryCommitmentHelperAddress =
     ?? CANARY_SEPOLIA_STRK20_LANE.helperAddress;
 export const canaryPublicationHelperAddress =
     process.env.NEXT_PUBLIC_CANARY_PUBLICATION_HELPER_ADDRESS ?? "";
+export const canaryIpfsGateway = process.env.NEXT_PUBLIC_CANARY_IPFS_GATEWAY ?? "";
 export const canaryStrk20PrivacyPoolAddress =
     process.env.NEXT_PUBLIC_CANARY_STRK20_POOL_ADDRESS
     ?? CANARY_SEPOLIA_STRK20_LANE.poolAddress;

@@ -81,6 +81,7 @@ function reportEvent(artifact: ReleasedReportArtifact) {
   const [artifactSha256High, artifactSha256Low] = feltPairFromSha256Hex(digest);
   return {
     emitter: "0x0444",
+    transactionHash: "0x1",
     reportIdHash: num.toHex(hash.starknetKeccak(artifact.reportId)),
     artifactSha256High,
     artifactSha256Low,
@@ -183,6 +184,12 @@ test("rebuilds one event-verified report with empty finalized signals", async ()
       hotScore: 14471.4577111,
       tipsOpen: true,
       publicationStatus: "anchored",
+      releasedArtifactCid: cidV1FromSha256Hex(sha256Hex(artifact)),
+      anchor: {
+        transactionHash: "0x1",
+        replication: "replicated",
+        verification: "anchored",
+      },
     },
   ]);
 });
@@ -450,6 +457,7 @@ test("uses exact code-unit ID tie-breaks in rebuild and CanaryService Hot/New fe
         releaseArtifact: artifact,
         releaseArtifactCid: cidV1FromSha256Hex(sha256Hex(artifact)),
         releaseArtifactSha256: sha256Hex(artifact),
+        releaseArtifactReplication: "replicated" as const,
         anchorTransactionHash: "0x1",
         publicationStatus: "anchored" as const,
       })));
@@ -769,6 +777,7 @@ test("paginates exact helper event streams and rejects malformed RPC pages", asy
         return {
           events: [{
             from_address: HELPER_ADDRESS,
+            transaction_hash: "0xabc",
             keys: [reportSelector, reportValue.reportIdHash],
             data: [
               reportValue.artifactSha256High,
@@ -803,6 +812,7 @@ test("paginates exact helper event streams and rejects malformed RPC pages", asy
   const collected = await collectRebuildChainData(source, "0x444");
   assert.equal(collected.operatorAttestationPublicKey, OPERATOR_PUBLIC_KEY);
   assert.equal(collected.reportEvents.length, 1);
+  assert.equal(collected.reportEvents[0].transactionHash, "0xabc");
   assert.equal(collected.batchEvents.length, 1);
   assert.equal(calls.length, 3);
   for (const call of calls) {
@@ -877,6 +887,7 @@ test("writes only after exact RPC wallet verification succeeds", async () => {
         ? {
             events: [{
               from_address: HELPER_ADDRESS,
+              transaction_hash: "0x1",
               keys: [reportSelector, reportValue.reportIdHash],
               data: [
                 reportValue.artifactSha256High,

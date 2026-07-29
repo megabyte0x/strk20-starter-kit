@@ -116,6 +116,7 @@ export interface PostRecord {
   releaseArtifact?: ReleasedReportArtifact;
   releaseArtifactCid?: string;
   releaseArtifactSha256?: string;
+  releaseArtifactReplication?: "local" | "replicated" | "failed";
   anchorTransactionHash?: string;
   publicationStatus?: "pending" | "anchored" | "failed" | "demo";
   publicationFailureKind?: "retryable" | "terminal";
@@ -220,7 +221,7 @@ export interface PublicReportDto {
   postId?: string;
 }
 
-export interface PublicPostDto {
+interface PublicPostDtoBase {
   id: string;
   reportId: string;
   organizationId: string;
@@ -233,6 +234,39 @@ export interface PublicPostDto {
   supportScore: number;
   hotScore: number;
   tipsOpen: boolean;
-  publicationStatus: "pending" | "anchored" | "failed" | "demo";
-  publicationRetryable?: boolean;
 }
+
+export type PublicPostDto = PublicPostDtoBase & (
+  | {
+      publicationStatus: "anchored";
+      releasedArtifactCid: string;
+      anchor: {
+        transactionHash: string;
+        replication: "local" | "replicated" | "failed";
+        verification: "anchored";
+      };
+      publicationRetryable?: never;
+    }
+  | {
+      publicationStatus: "demo";
+      releasedArtifactCid: string;
+      anchor: {
+        transactionHash?: never;
+        replication: "local" | "replicated" | "failed";
+        verification: "local-demo";
+      };
+      publicationRetryable?: never;
+    }
+  | {
+      publicationStatus: "pending";
+      releasedArtifactCid?: never;
+      anchor?: never;
+      publicationRetryable?: never;
+    }
+  | {
+      publicationStatus: "failed";
+      releasedArtifactCid?: never;
+      anchor?: never;
+      publicationRetryable: boolean;
+    }
+);

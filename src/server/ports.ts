@@ -13,7 +13,10 @@ export interface ContentStore {
   putEncryptedEnvelope(envelope: CiphertextEnvelope): Promise<{ cid: string }>;
   putPublicArtifact(
     artifact: ReleasedReportArtifact | SignedSignalBatchArtifact,
-  ): Promise<{ cid: string }>;
+  ): Promise<{
+    cid: string;
+    replication?: "local" | "replicated" | "failed";
+  }>;
 }
 
 export interface ReplicationTarget {

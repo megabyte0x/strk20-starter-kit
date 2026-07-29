@@ -14,6 +14,7 @@ import {
   addrSTRK,
   canaryCommitmentHelperAddress,
   canaryExplorerBase,
+  canaryIpfsGateway,
   canaryPublicationHelperAddress,
   canaryTipPoolAddress,
 } from "@/utils/constants";
@@ -68,6 +69,13 @@ import {
   walletGate,
 } from "@/features/wallet/strk20";
 import styles from "./canary.module.css";
+import { storeDemoReleasedArtifact } from "./demo-artifact-store";
+import {
+  VerificationProvenance,
+  VoteSigningDisclosure,
+  voteAcceptedMessage,
+  voteSignalLabel,
+} from "./public-verification";
 
 const DEMO_TOKEN = { symbol: "STRK", address: addrSTRK, decimals: 18 };
 const MAX_EVIDENCE_FILE_BYTES = 64 * 1024;
@@ -649,6 +657,7 @@ export default function CanaryApp() {
           if (mode !== "demo") {
             return canaryApi.publishReport(storedReport.id, payload);
           }
+          const storedArtifact = await storeDemoReleasedArtifact(payload, window.localStorage);
           return {
             id: payload.artifact.postId,
             reportId: payload.artifact.reportId,
@@ -663,6 +672,11 @@ export default function CanaryApp() {
             hotRank: Date.parse(payload.artifact.publishedAt),
             token: selectedOrganization.supportedToken,
             publicationStatus: "demo" as const,
+            releasedArtifactCid: storedArtifact.cid,
+            anchor: {
+              replication: storedArtifact.replication,
+              verification: "local-demo" as const,
+            },
           };
         },
       });
@@ -688,7 +702,7 @@ export default function CanaryApp() {
       setStoredReport({ ...storedReport, status: "published" });
       setPosts((current) => [post, ...current.filter((item) => item.id !== post.id)]);
       setActivePostId(post.id);
-      setFlow((current) => transition(current, { type: "succeed", step: "feed", message: mode === "demo" ? "Local demo release stored; it is not chain-verifiable." : "Public release event verified. The disclosure is now irreversible." }));
+      setFlow((current) => transition(current, { type: "succeed", step: "feed", message: mode === "demo" ? "Local demo release stored in this browser; it is not chain-verifiable or publicly replicated." : "Public release event verified. The disclosure is now irreversible." }));
     } catch (error) {
       setFlow((current) => transition(current, { type: "fail", message: error instanceof Error ? error.message : "Public release failed." }));
     }
@@ -1329,6 +1343,7 @@ export default function CanaryApp() {
           <div className={styles.feedList}>
             {feedPosts.length ? feedPosts.map((post) => (
             <article className={styles.feedCard} key={post.id}>
+              <VoteSigningDisclosure mode={mode} className={`${styles.voteDisclosure} ${styles.feedVoteDisclosure}`} />
               <div className={styles.voteRail}>
                 <button type="button" aria-label={`Upvote ${post.headline}`} disabled={voteState === "pending" && activePostId === post.id} onClick={() => void submitVote(post.id, "up")}>↑</button>
                 <b aria-live="polite">{post.upvotes - post.downvotes}</b>
@@ -1339,7 +1354,16 @@ export default function CanaryApp() {
                 <h2>{post.headline}</h2>
                 <p>{post.disclosure.slice(0, 240)}{post.disclosure.length > 240 ? "…" : ""}</p>
                 <Link className={styles.textButton} href={`/post/${encodeURIComponent(post.id)}`}>Open disclosure →</Link>
-                {activePostId === post.id && voteState === "success" ? <small className={styles.voteFeedback}>Signed vote accepted. The current order stays stable until you refresh or change sort.</small> : null}
+                {post.publicationStatus === "anchored" || post.publicationStatus === "demo" ? (
+                  <VerificationProvenance
+                    post={post}
+                    explorerBase={canaryExplorerBase[2]}
+                    helperAddress={canaryPublicationHelperAddress || undefined}
+                    ipfsGateway={canaryIpfsGateway || undefined}
+                    className={styles.verificationPanel}
+                  />
+                ) : null}
+                {activePostId === post.id && voteState === "success" ? <small className={styles.voteFeedback}>{voteAcceptedMessage(mode)} The current order stays stable until you refresh or change sort.</small> : null}
                 {activePostId === post.id && voteState === "duplicate" ? <small className={styles.voteFeedback}>Duplicate vote retry detected; totals were not changed.</small> : null}
                 {activePostId === post.id && voteState === "error" ? <small className={styles.voteFeedback}>Vote signing or submission failed. Reconnect and retry.</small> : null}
               </div>
@@ -1359,7 +1383,7 @@ export default function CanaryApp() {
             <Link className={styles.secondaryButton} href="/submit">Submit a report →</Link>
           </aside>
         </div>
-        <Notice tone="note">Support score is a rounded aggregate signal, not an exact pooled balance. Wallet and tip identities are intentionally absent.</Notice>
+        <Notice tone="note">Support score is a rounded aggregate signal, not an exact pooled balance. Signed batch artifacts publish wallet vote proofs for independent verification; tip signals remain bucketed.</Notice>
       </>
     );
   }
@@ -1377,15 +1401,24 @@ export default function CanaryApp() {
           <div className={styles.disclosureMast}><span>PUBLIC DISCLOSURE</span><time>{new Date(activePost.publishedAt).toLocaleString()}</time></div>
           <h1>{activePost.headline}</h1>
           <div className={styles.disclosureDeck}>Report {short(activePost.reportId, 12, 6)} · authorship release signature accepted</div>
+          {activePost.publicationStatus === "anchored" || activePost.publicationStatus === "demo" ? (
+            <VerificationProvenance
+              post={activePost}
+              explorerBase={canaryExplorerBase[2]}
+              helperAddress={canaryPublicationHelperAddress || undefined}
+              ipfsGateway={canaryIpfsGateway || undefined}
+              className={styles.verificationPanel}
+            />
+          ) : null}
           <div className={styles.prose}>{activePost.disclosure.split("\n").filter(Boolean).map((paragraph, index) => <p key={index}>{paragraph}</p>)}</div>
           <aside className={styles.evidenceAside}><h2>Evidence register</h2>{activePost.evidence.length ? <ol>{activePost.evidence.map((item) => <li key={item.name}><b>{item.name}</b><code>{item.type} · {Math.ceil(item.size / 1024)} KB</code><button type="button" onClick={() => downloadEvidence(item)}>Download released evidence</button></li>)}</ol> : <p>No evidence released.</p>}</aside>
         </article>
         <div className={styles.publicActions}>
           <section>
-            <div className={styles.actionLabel}>SIGNED PUBLIC SIGNAL</div><h2>Does this disclosure serve the public interest?</h2>
+            <div className={styles.actionLabel}>{voteSignalLabel(mode)}</div><h2>Does this disclosure serve the public interest?</h2>
+            <VoteSigningDisclosure mode={mode} className={styles.voteDisclosure} />
             <div className={styles.voteButtons}><button disabled={voteState === "pending"} onClick={() => void submitVote(activePost.id, "up")} type="button">↑ Up <b>{activePost.upvotes}</b></button><button disabled={voteState === "pending"} onClick={() => void submitVote(activePost.id, "down")} type="button">↓ Down <b>{activePost.downvotes}</b></button></div>
-            {mode === "demo" ? <small>Local demo simulates signature acceptance; no network signature is claimed.</small> : <small>A one-session Stark key signs the vote. The public feed stores aggregates, not voter identities.</small>}
-            {voteState === "success" ? <Notice tone="success">Signed vote accepted. <button className={styles.inlineButton} type="button" onClick={() => void submitVote(activePost.id, lastVoteDirection, true)}>Retry same vote</button></Notice> : null}
+            {voteState === "success" ? <Notice tone="success">{voteAcceptedMessage(mode)} <button className={styles.inlineButton} type="button" onClick={() => void submitVote(activePost.id, lastVoteDirection, true)}>Retry same vote</button></Notice> : null}
             {voteState === "duplicate" ? <Notice tone="note">Duplicate vote retry detected; totals were not changed.</Notice> : null}
             {voteState === "error" ? <Notice tone="danger">Vote signing or submission failed. Reconnect and retry.</Notice> : null}
           </section>

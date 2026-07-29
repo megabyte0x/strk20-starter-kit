@@ -101,7 +101,7 @@ export interface StoredReport extends AuthorshipProof {
   ciphertextEnvelope: CiphertextEnvelope;
 }
 
-export interface PublicPost {
+interface PublicPostBase {
   id: string;
   reportId: string;
   organizationId: string;
@@ -114,9 +114,42 @@ export interface PublicPost {
   supportScore: number;
   hotRank: number;
   token: TokenConfig;
-  publicationStatus: "pending" | "anchored" | "failed" | "demo";
-  publicationRetryable?: boolean;
 }
+
+export type PublicPost = PublicPostBase & (
+  | {
+      publicationStatus: "anchored";
+      releasedArtifactCid: string;
+      anchor: {
+        transactionHash: string;
+        replication: "local" | "replicated" | "failed";
+        verification: "anchored";
+      };
+      publicationRetryable?: never;
+    }
+  | {
+      publicationStatus: "demo";
+      releasedArtifactCid: string;
+      anchor: {
+        transactionHash?: never;
+        replication: "local" | "replicated" | "failed";
+        verification: "local-demo";
+      };
+      publicationRetryable?: never;
+    }
+  | {
+      publicationStatus: "pending";
+      releasedArtifactCid?: never;
+      anchor?: never;
+      publicationRetryable?: never;
+    }
+  | {
+      publicationStatus: "failed";
+      releasedArtifactCid?: never;
+      anchor?: never;
+      publicationRetryable: boolean;
+    }
+);
 
 export interface Challenge {
   id: string;

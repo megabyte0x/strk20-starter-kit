@@ -175,7 +175,9 @@ export class ReplicatingContentStore implements ContentStore {
     return this.local.putEncryptedEnvelope(envelope);
   }
 
-  async putPublicArtifact(artifact: PublicArtifact): Promise<{ cid: string }> {
+  async putPublicArtifact(
+    artifact: PublicArtifact,
+  ): Promise<{ cid: string; replication: "replicated" | "failed" }> {
     assertPublicArtifact(artifact);
     const expectedBytes = canonicalBytes(artifact);
     const digest = sha256HexBytes(expectedBytes);
@@ -190,11 +192,12 @@ export class ReplicatingContentStore implements ContentStore {
       throw new Error(`Local artifact canonical bytes mismatch for ${digest}`);
     }
 
-    await this.serialized(async () => {
+    const replication = await this.serialized(async () => {
       const ledger = await this.readLedger();
-      await this.attemptReplication(ledger, digest, cid, storedBytes);
+      if (ledger[digest]?.state === "replicated") return "replicated" as const;
+      return this.attemptReplication(ledger, digest, cid, storedBytes);
     });
-    return { cid };
+    return { cid, replication };
   }
 
   async retryPending(): Promise<void> {
@@ -227,7 +230,7 @@ export class ReplicatingContentStore implements ContentStore {
     digest: string,
     cid: string,
     bytes: Uint8Array,
-  ): Promise<void> {
+  ): Promise<"replicated" | "failed"> {
     const attempts = (ledger[digest]?.attempts ?? 0) + 1;
     ledger[digest] = {
       state: "pending",
@@ -258,6 +261,7 @@ export class ReplicatingContentStore implements ContentStore {
       };
     }
     await this.writeLedger(ledger);
+    return ledger[digest].state === "replicated" ? "replicated" : "failed";
   }
 
   private async readLocalArtifact(digest: string, cid: string): Promise<Uint8Array> {

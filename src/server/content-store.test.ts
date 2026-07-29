@@ -42,17 +42,18 @@ test("public artifacts are stored as their exact canonical bytes without a trail
   const expectedBytes = canonicalBytes(value);
   const expectedDigest = sha256HexBytes(expectedBytes);
 
-  const { cid } = await store.putPublicArtifact(value);
+  const { cid, replication } = await store.putPublicArtifact(value);
   const storedBytes = new Uint8Array(
     await readFile(path.join(rootDirectory, "public", `sha256-${expectedDigest.slice(2)}.json`)),
   );
 
   assert.equal(cid, cidV1FromSha256Hex(expectedDigest));
+  assert.equal(replication, "local");
   assert.deepEqual(storedBytes, expectedBytes);
   assert.equal(storedBytes.at(-1), "}".charCodeAt(0));
   assert.notEqual(storedBytes.at(-1), "\n".charCodeAt(0));
   assert.equal(sha256HexBytes(storedBytes), expectedDigest);
-  assert.deepEqual(await store.putPublicArtifact(value), { cid });
+  assert.deepEqual(await store.putPublicArtifact(value), { cid, replication: "local" });
 });
 
 test("public artifact writes reject a corrupt file at the canonical digest path", async () => {
@@ -87,6 +88,7 @@ test("public artifacts return raw CIDv1 while keeping the local digest filename 
 
   assert.deepEqual(await store.putPublicArtifact(artifact), {
     cid: cidV1FromSha256Hex(digest),
+    replication: "local",
   });
   assert.deepEqual(
     new Uint8Array(

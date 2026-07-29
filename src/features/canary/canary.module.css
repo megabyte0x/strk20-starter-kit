@@ -1925,6 +1925,40 @@
   font: 600 10px/1.35 var(--font-mono-ui), monospace;
 }
 
+.voteDisclosure {
+  display: block;
+  color: var(--muted);
+  font: 600 11px/1.45 var(--font-body), sans-serif;
+}
+
+.feedVoteDisclosure {
+  grid-column: 1 / -1;
+}
+
+.verificationPanel {
+  display: grid;
+  gap: .45rem;
+  margin-top: 1rem;
+  padding: .85rem;
+  border: 1px solid var(--rule);
+  background: color-mix(in srgb, var(--paper) 86%, transparent);
+  overflow-wrap: anywhere;
+}
+
+.verificationPanel strong,
+.verificationPanel dt {
+  font-family: var(--font-display), sans-serif;
+}
+
+.verificationPanel dl,
+.verificationPanel p {
+  margin: 0;
+}
+
+.verificationPanel a {
+  width: fit-content;
+}
+
 .readerAside {
   position: sticky;
   top: 24px;

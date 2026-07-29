@@ -63,6 +63,12 @@ interface RawPost {
   hotScore: number;
   publicationStatus: "pending" | "anchored" | "failed" | "demo";
   publicationRetryable?: boolean;
+  releasedArtifactCid?: string;
+  anchor?: {
+    transactionHash?: string;
+    replication: "local" | "replicated" | "failed";
+    verification: "anchored" | "local-demo";
+  };
 }
 
 function messageFromEnvelope(value: unknown, fallback: string): { message: string; code?: string } {
@@ -163,7 +169,7 @@ function evidenceFromRaw(entry: RawPost["publicPackage"]["evidence"][number]): E
 }
 
 function post(raw: RawPost): PublicPost {
-  return {
+  const base = {
     id: raw.id,
     reportId: raw.reportId,
     organizationId: raw.organizationId,
@@ -176,9 +182,48 @@ function post(raw: RawPost): PublicPost {
     supportScore: raw.supportScore,
     hotRank: raw.hotScore,
     token: { address: addrSTRK, symbol: "STRK", decimals: 18 },
-    publicationStatus: raw.publicationStatus,
-    publicationRetryable: raw.publicationRetryable,
   };
+  if (raw.publicationStatus === "anchored") {
+    if (
+      !raw.releasedArtifactCid ||
+      !raw.anchor?.transactionHash ||
+      raw.anchor.verification !== "anchored"
+    ) {
+      throw new Error("Anchored post verification provenance is missing.");
+    }
+    return {
+      ...base,
+      publicationStatus: raw.publicationStatus,
+      releasedArtifactCid: raw.releasedArtifactCid,
+      anchor: {
+        transactionHash: raw.anchor.transactionHash,
+        replication: raw.anchor.replication,
+        verification: raw.anchor.verification,
+      },
+    };
+  }
+  if (raw.publicationStatus === "demo") {
+    if (!raw.releasedArtifactCid || raw.anchor?.verification !== "local-demo") {
+      throw new Error("Demo post verification provenance is missing.");
+    }
+    return {
+      ...base,
+      publicationStatus: raw.publicationStatus,
+      releasedArtifactCid: raw.releasedArtifactCid,
+      anchor: {
+        replication: raw.anchor.replication,
+        verification: raw.anchor.verification,
+      },
+    };
+  }
+  if (raw.publicationStatus === "failed") {
+    return {
+      ...base,
+      publicationStatus: raw.publicationStatus,
+      publicationRetryable: raw.publicationRetryable === true,
+    };
+  }
+  return { ...base, publicationStatus: raw.publicationStatus };
 }
 
 export const canaryApi = {

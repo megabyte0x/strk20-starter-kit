@@ -1,14 +1,6 @@
-import { apiResponse } from "@/server/http";
 import { getCanaryService } from "@/server/container";
+import { createPostHandler } from "@/server/reader-route-handlers";
 
 export const runtime = "nodejs";
 
-export async function GET(
-  _request: Request,
-  context: { params: Promise<{ postId: string }> },
-) {
-  return apiResponse(async () => {
-    const { postId } = await context.params;
-    return getCanaryService().getPublicPost(postId);
-  });
-}
+export const GET = createPostHandler(getCanaryService);
