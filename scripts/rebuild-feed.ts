@@ -142,26 +142,16 @@ function parseRpcEvent(value: unknown, helperAddress: string): RpcEvent {
   if (!event || !Array.isArray(event.keys) || !Array.isArray(event.data)) {
     throw new Error("MALFORMED_RPC_EVENT");
   }
+  // The JSON-RPC FELT grammar permits uppercase and zero-padded hex, so felts
+  // are normalized rather than required to arrive canonical.
   const fromAddress = normalizedFelt(event.from_address, "RPC_EVENT_EMITTER", true);
-  if (event.from_address !== fromAddress) throw new Error("NONCANONICAL_RPC_EVENT_FELT");
   if (fromAddress !== helperAddress) throw new Error("RPC_EVENT_HELPER_MISMATCH");
   const acceptedBlockNumber = parseRpcBlockNumber(event.block_number);
   const transactionHash = event.transaction_hash === undefined
     ? undefined
     : normalizedFelt(event.transaction_hash, "RPC_EVENT_TRANSACTION_HASH", true);
-  if (event.transaction_hash !== undefined && event.transaction_hash !== transactionHash) {
-    throw new Error("NONCANONICAL_RPC_EVENT_FELT");
-  }
-  const keys = event.keys.map((part, index) => {
-    const normalized = normalizedFelt(part, `RPC_EVENT_KEY_${index}`);
-    if (part !== normalized) throw new Error("NONCANONICAL_RPC_EVENT_FELT");
-    return normalized;
-  });
-  const data = event.data.map((part, index) => {
-    const normalized = normalizedFelt(part, `RPC_EVENT_DATA_${index}`);
-    if (part !== normalized) throw new Error("NONCANONICAL_RPC_EVENT_FELT");
-    return normalized;
-  });
+  const keys = event.keys.map((part, index) => normalizedFelt(part, `RPC_EVENT_KEY_${index}`));
+  const data = event.data.map((part, index) => normalizedFelt(part, `RPC_EVENT_DATA_${index}`));
   return { fromAddress, blockNumber: acceptedBlockNumber, transactionHash, keys, data };
 }
 
@@ -274,7 +264,10 @@ export async function fetchArtifactFromGateway(
   cid: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<Uint8Array> {
-  const response = await fetchImpl(new URL(`ipfs/${encodeURIComponent(cid)}`, gateway));
+  // A trailing slash keeps any gateway path prefix; URL resolution would
+  // otherwise drop the last path segment of a prefixed gateway URL.
+  const base = gateway.endsWith("/") ? gateway : `${gateway}/`;
+  const response = await fetchImpl(new URL(`ipfs/${encodeURIComponent(cid)}`, base));
   if (!response || typeof response.ok !== "boolean" || typeof response.status !== "number") {
     throw new Error("MALFORMED_IPFS_RESPONSE");
   }

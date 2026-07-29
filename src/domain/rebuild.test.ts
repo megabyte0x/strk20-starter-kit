@@ -1102,21 +1102,44 @@ test("paginates exact helper event streams and rejects malformed RPC pages", asy
     async getEvents() { return { events: [], continuation_token: "cycle" }; },
     async callContract() { return [OPERATOR_PUBLIC_KEY]; },
   }, "0x444"), /RPC_CONTINUATION_TOKEN_CYCLE/);
-  await assert.rejects(collectRebuildChainData({
+  // RPC FELT grammar allows uppercase and zero-padded hex; both must normalize
+  // to the same collected chain data as canonical encodings.
+  const mangledFelt = (felt: string) => `0x0${felt.slice(2).toUpperCase()}`;
+  const mangled = await collectRebuildChainData({
     async getEvents(filter) {
-      return filter.keys[0][0] === reportSelector
-        ? { events: [] }
-        : {
+      return (filter.keys as string[][])[0][0] === reportSelector
+        ? {
             events: [{
-              from_address: HELPER_ADDRESS,
-              block_number: 10,
-              keys: [batchSelector, "0x00"],
-              data: ["0x1", "0x2", "0x0", "0x0"],
+              from_address: mangledFelt(HELPER_ADDRESS),
+              block_number: 12,
+              transaction_hash: "0x0ABC",
+              keys: [
+                mangledFelt(reportSelector),
+                reportValue.reportSequence,
+                mangledFelt(reportValue.reportIdHash),
+              ],
+              data: [
+                mangledFelt(reportValue.artifactSha256High),
+                mangledFelt(reportValue.artifactSha256Low),
+                mangledFelt(reportValue.authorPublicKeyHash),
+              ],
             }],
-          };
+          }
+        : { events: [] };
     },
     async callContract() { return [OPERATOR_PUBLIC_KEY]; },
-  }, "0x444"), /NONCANONICAL_RPC_EVENT_FELT/);
+  }, "0x444");
+  assert.equal(mangled.reportEvents.length, 1);
+  assert.deepEqual(mangled.reportEvents[0], {
+    emitter: "0x444",
+    reportSequence: collected.reportEvents[0].reportSequence,
+    reportIdHash: reportValue.reportIdHash,
+    artifactSha256High: reportValue.artifactSha256High,
+    artifactSha256Low: reportValue.artifactSha256Low,
+    authorPublicKeyHash: reportValue.authorPublicKeyHash,
+    transactionHash: "0xabc",
+    blockNumber: 12,
+  });
 
   for (const blockNumber of [
     undefined,

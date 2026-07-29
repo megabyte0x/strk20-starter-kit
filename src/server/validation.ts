@@ -9,6 +9,8 @@ import type {
   VoteDirection,
 } from "@/domain/types";
 
+const STARK_FIELD_PRIME = (1n << 251n) + 17n * (1n << 192n) + 1n;
+
 function exactKeys(
   value: Record<string, unknown>,
   expected: readonly string[],
@@ -148,10 +150,20 @@ export function publicationRequest(input: unknown, routeReportId: string): {
   if (artifactValue.confirmationKind === "demo") {
     return { reportId: routeReportId, artifact: artifactValue, artifactSha256 };
   }
-  const publicationTransactionHash = string(value, "publicationTransactionHash", {
+  // Wallets may return padded or uppercase hex; normalize instead of rejecting,
+  // or an accepted on-chain publish could never be recorded by retrying clients.
+  const publicationTransactionHashInput = string(value, "publicationTransactionHash", {
     max: 66,
-    pattern: /^0x[1-9a-f][0-9a-f]*$/,
+    pattern: /^0[xX][0-9a-fA-F]+$/,
   });
+  const numeric = BigInt(publicationTransactionHashInput);
+  if (numeric === 0n || numeric >= STARK_FIELD_PRIME) {
+    throw malformed(
+      "publicationTransactionHash must be a nonzero Starknet field element",
+      "publicationTransactionHash",
+    );
+  }
+  const publicationTransactionHash = `0x${numeric.toString(16)}`;
   return {
     reportId: routeReportId,
     artifact: artifactValue,

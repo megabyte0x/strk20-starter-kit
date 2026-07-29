@@ -39,9 +39,10 @@ chain link, and feed invariant passes.
 `canonicalJson(value)` recursively processes a JSON value as follows:
 
 1. preserve array order and recursively process each element;
-2. for every object, omit properties whose value is `undefined`, sort keys by
-   ECMAScript `String.prototype.localeCompare` with no `locales` or `options`
-   arguments, and recursively process each value; and
+2. for every object, omit properties whose value is `undefined`, sort keys in
+   ascending UTF-16 code-unit order (ECMAScript `<` string comparison — for the
+   ASCII keys used by every Canary artifact this equals byte order; never a
+   locale-sensitive collation), and recursively process each value; and
 3. serialize the result with `JSON.stringify` and no added whitespace.
 
 Canonical artifact bytes are exactly the UTF-8 encoding of that string. There
@@ -203,8 +204,11 @@ BatchAnchored   = 0x22bdc51ddf143e4381e33dac6756446090c746a801c5db7f663aaeef2e88
 ```
 
 Each RPC event's `from_address` must numerically equal the configured helper.
-RPC event felts must be minimal lowercase hexadecimal. Keys and data have exact
-lengths and positions:
+RPC event felts follow the JSON-RPC `FELT` grammar (a `0x`/`0X` prefix and
+hexadecimal digits, which may be uppercase or zero-padded); a verifier
+numerically normalizes each felt to minimal lowercase form before use and
+rejects values outside the Stark field. Keys and data have exact lengths and
+positions:
 
 ```text
 ReportPublished

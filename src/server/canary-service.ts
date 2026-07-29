@@ -14,7 +14,7 @@ import {
 } from "@/domain/canonical";
 import { validateReleasedReportArtifact } from "@/domain/availability";
 import { cidV1FromSha256Hex } from "@/domain/cid";
-import { conflict, DomainError, notFound } from "@/domain/errors";
+import { conflict, DomainError, malformed, notFound } from "@/domain/errors";
 import { compareCodeUnits, rankPost, redditHot } from "@/domain/ranking";
 import { verifyStarkSignature } from "@/domain/signatures";
 import { hash, num } from "starknet";
@@ -43,6 +43,8 @@ import type {
   WalletVoteVerifier,
 } from "./ports";
 import { FileRepository } from "./file-repository";
+
+const STARK_FIELD_PRIME = (1n << 251n) + 17n * (1n << 192n) + 1n;
 
 type SignatureVerifier = (
   publicKey: string,
@@ -331,7 +333,7 @@ export class CanaryService {
     const state = await this.options.repository.read();
     return state.reports
       .filter((report) => !organizationId || report.organizationId === organizationId)
-      .sort((left, right) => right.createdAt.localeCompare(left.createdAt) || left.id.localeCompare(right.id))
+      .sort((left, right) => compareCodeUnits(right.createdAt, left.createdAt) || compareCodeUnits(left.id, right.id))
       .map(publicReport);
   }
 
@@ -585,6 +587,7 @@ export class CanaryService {
     signature: WalletSignature;
   }) {
     const signature = [...input.signature];
+    const walletAddress = this.normalizedWalletAddress(input.walletAddress);
     const state = await this.options.repository.read();
     this.requireActionablePost(state, input.postId);
     const typedData = walletVoteTypedData({
@@ -595,6 +598,7 @@ export class CanaryService {
     });
     const verification = await this.options.walletVoteVerifier.verify({
       ...input,
+      walletAddress,
       signature: [...signature],
       typedData: typedData as unknown as Record<string, unknown>,
     });
@@ -602,9 +606,9 @@ export class CanaryService {
       throw new DomainError("SIGNATURE_FAILURE", "The vote intent signature is invalid", 401);
     }
     const intentHash = sha256Hex(typedData);
-    const walletId = this.walletId(input.walletAddress);
+    const walletId = this.walletId(walletAddress);
     const publicProof = {
-      voterAddress: input.walletAddress,
+      voterAddress: walletAddress,
       intentId: input.intentId,
       signature,
       chainId: this.options.chainId,
@@ -613,9 +617,13 @@ export class CanaryService {
     const postId = await this.options.repository.transaction((draft) => {
       const currentPost = this.requireActionablePost(draft, input.postId);
       const existing = draft.votes.find(
-        (vote) => vote.postId === input.postId && vote.walletId === walletId,
+        (vote) =>
+          vote.postId === input.postId &&
+          (vote.walletId === walletId ||
+            this.sameNormalizedWalletAddress(vote.voterAddress, walletAddress)),
       );
       if (existing) {
+        existing.walletId = walletId;
         existing.voterAddress = publicProof.voterAddress;
         existing.intentId = publicProof.intentId;
         existing.signature = publicProof.signature;
@@ -651,7 +659,7 @@ export class CanaryService {
     amount: string;
     transactionHash: string;
   }) {
-    const walletId = this.walletId(input.payerWalletAddress);
+    const walletId = this.walletId(this.normalizedWalletAddress(input.payerWalletAddress));
     const pending = await this.options.repository.transaction((draft) => {
       const post = this.requireActionablePost(draft, input.postId);
       if (post.payoutState === "closed") {
@@ -1080,6 +1088,29 @@ export class CanaryService {
 
   private walletId(walletAddress: string): string {
     return this.secretHmac(`wallet:${walletAddress.toLowerCase()}`);
+  }
+
+  private normalizedWalletAddress(walletAddress: string): string {
+    if (!/^0[xX][0-9a-fA-F]+$/.test(walletAddress)) {
+      throw malformed("walletAddress must be 0x-prefixed hexadecimal", "walletAddress");
+    }
+    const numeric = BigInt(walletAddress);
+    if (numeric === 0n || numeric >= STARK_FIELD_PRIME) {
+      throw malformed("walletAddress must be a nonzero Starknet field element", "walletAddress");
+    }
+    return `0x${numeric.toString(16)}`;
+  }
+
+  private sameNormalizedWalletAddress(
+    stored: string | undefined,
+    normalized: string,
+  ): boolean {
+    if (typeof stored !== "string" || !/^0[xX][0-9a-fA-F]+$/.test(stored)) return false;
+    try {
+      return BigInt(stored) === BigInt(normalized);
+    } catch {
+      return false;
+    }
   }
 
   private secretHmac(value: string): string {

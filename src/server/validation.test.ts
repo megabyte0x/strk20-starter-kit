@@ -57,6 +57,24 @@ test("publication request rejects route mismatch, malformed nested fields, diges
   }
 });
 
+test("publication transaction hashes from wallets normalize to minimal lowercase hex", () => {
+  for (const wireHash of ["0xabc", "0x0abc", "0x00ABC", "0X0abc"]) {
+    assert.equal(
+      publicationRequest(body({ publicationTransactionHash: wireHash }), "report-1")
+        .publicationTransactionHash,
+      "0xabc",
+    );
+  }
+  for (const rejected of ["0x0", "0x00", "abc", "0xg1", ""]) {
+    assert.throws(
+      () => publicationRequest(body({ publicationTransactionHash: rejected }), "report-1"),
+      (error: unknown) => Boolean(
+        error && typeof error === "object" && "code" in error && error.code === "MALFORMED_INPUT",
+      ),
+    );
+  }
+});
+
 test("demo publication omits a transaction hash while real publication requires one", () => {
   const demoArtifact = { ...ARTIFACT, confirmationKind: "demo" as const };
   assert.equal(

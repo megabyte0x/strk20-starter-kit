@@ -9,7 +9,7 @@
     "anchor-batch": "tsx scripts/anchor-signal-batch.ts",
     "rebuild-feed": "tsx scripts/rebuild-feed.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test \"src/**/*.test.ts\"",
+    "test": "tsx --test \"src/**/*.test.ts\" \"src/**/*.test.tsx\"",
     "check": "yarn typecheck && yarn test && yarn build"
   },
   "dependencies": {

@@ -275,15 +275,20 @@ export class ReplicatingContentStore implements ContentStore {
     const retryable = Object.entries(ledger).filter(
       ([, entry]) => entry.state === "pending" || entry.state === "failed",
     );
-    const jobs = await Promise.all(
-      retryable.map(async ([digest, entry]) => ({
-        digest,
-        cid: entry.cid,
-        bytes: await this.readLocalArtifact(digest, entry.cid),
-      })),
-    );
-    for (const job of jobs) {
-      await this.attemptReplication(job.digest, job.cid, job.bytes);
+    // One unreadable local artifact must not block retries for the others.
+    const failures: string[] = [];
+    for (const [digest, entry] of retryable) {
+      let bytes: Uint8Array;
+      try {
+        bytes = await this.readLocalArtifact(digest, entry.cid);
+      } catch (error) {
+        failures.push(`${digest}: ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
+      await this.attemptReplication(digest, entry.cid, bytes);
+    }
+    if (failures.length > 0) {
+      throw new Error(`Unreadable local artifacts during retry: ${failures.join("; ")}`);
     }
   }
 

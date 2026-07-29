@@ -57,11 +57,11 @@ function canonicalEvidence(evidence: EvidencePayload[]): EvidencePayload[] {
       encoding,
       contentBase64,
     }))
-    .sort((left, right) =>
-      `${left.name}\u0000${left.type}\u0000${left.size}\u0000${left.lastModified}\u0000${left.contentBase64}`.localeCompare(
-        `${right.name}\u0000${right.type}\u0000${right.size}\u0000${right.lastModified}\u0000${right.contentBase64}`,
-      ),
-    );
+    .sort((left, right) => {
+      const leftKey = `${left.name}\u0000${left.type}\u0000${left.size}\u0000${left.lastModified}\u0000${left.contentBase64}`;
+      const rightKey = `${right.name}\u0000${right.type}\u0000${right.size}\u0000${right.lastModified}\u0000${right.contentBase64}`;
+      return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
+    });
 }
 
 export function createConfidentialReportPackage(
@@ -188,7 +188,7 @@ function normalizeJson(value: unknown): unknown {
     return Object.fromEntries(
       Object.entries(value as Record<string, unknown>)
         .filter(([, entry]) => entry !== undefined)
-        .sort(([left], [right]) => left.localeCompare(right))
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
         .map(([key, entry]) => [key, normalizeJson(entry)]),
     );
   }

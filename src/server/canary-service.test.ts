@@ -1055,6 +1055,73 @@ test("vote create, retry, direction change, and clear adjust aggregates exactly 
   assert.deepEqual([cleared.upvotes, cleared.downvotes, cleared.netVotes], [0, 0, 0]);
 });
 
+test("equivalent wallet address encodings dedupe to one vote with a canonical voter address", async () => {
+  const { repository, service, post } = await publishedFixture({ mode: "demo" });
+  const first = await service.vote({
+    postId: post.id,
+    walletAddress: "0x999",
+    direction: "up",
+    intentId: "encoding-1",
+    signature: validWalletSignature,
+  });
+  assert.deepEqual([first.upvotes, first.downvotes], [1, 0]);
+  const padded = await service.vote({
+    postId: post.id,
+    walletAddress: "0x0999",
+    direction: "down",
+    intentId: "encoding-2",
+    signature: validWalletSignature,
+  });
+  assert.deepEqual([padded.upvotes, padded.downvotes], [0, 1]);
+  const uppercase = await service.vote({
+    postId: post.id,
+    walletAddress: "0X0999",
+    direction: "up",
+    intentId: "encoding-3",
+    signature: validWalletSignature,
+  });
+  assert.deepEqual([uppercase.upvotes, uppercase.downvotes], [1, 0]);
+  const votes = (await repository.read()).votes.filter((vote) => vote.postId === post.id);
+  assert.equal(votes.length, 1);
+  assert.equal(votes[0].voterAddress, "0x999");
+  await assert.rejects(
+    service.vote({
+      postId: post.id,
+      walletAddress: "0x0",
+      direction: "up",
+      intentId: "encoding-4",
+      signature: validWalletSignature,
+    }),
+    expectDomainCode("MALFORMED_INPUT"),
+  );
+});
+
+test("a legacy vote row with a padded voter address encoding cannot fork into a duplicate normalized voter", async () => {
+  const { repository, service, post } = await publishedFixture({ mode: "demo" });
+  await service.vote({
+    postId: post.id,
+    walletAddress: "0x999",
+    direction: "up",
+    intentId: "fork-1",
+    signature: validWalletSignature,
+  });
+  await repository.transaction((state) => {
+    state.votes[0].voterAddress = "0x0999";
+    state.votes[0].walletId = "legacy-hmac-of-padded-address";
+  });
+  await service.vote({
+    postId: post.id,
+    walletAddress: "0x999",
+    direction: "down",
+    intentId: "fork-2",
+    signature: validWalletSignature,
+  });
+  const votes = (await repository.read()).votes.filter((vote) => vote.postId === post.id);
+  assert.equal(votes.length, 1);
+  assert.equal(votes[0].voterAddress, "0x999");
+  assert.equal(votes[0].direction, "down");
+});
+
 test("verified vote inserts and updates persist defensively copied public proofs from the configured chain", async () => {
   let verifiedIntent: Parameters<WalletVoteVerifier["verify"]>[0] | undefined;
   const { directory, organization, repository, service, post } = await publishedFixture({

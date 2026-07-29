@@ -316,6 +316,31 @@ test("retryPending retries failed and crash-left pending artifacts and increment
   }
 });
 
+test("one unreadable local artifact does not block retries for the remaining entries", async () => {
+  const directory = await makeDirectory();
+  const received: Uint8Array[] = [];
+  const store = new ReplicatingContentStore(
+    directory,
+    targetFrom(async (bytes) => {
+      received.push(Uint8Array.from(bytes));
+      throw new Error("temporary failure");
+    }),
+    () => new Date("2026-07-28T14:05:00.000Z"),
+  );
+  await store.putPublicArtifact(REPORT);
+  await store.putPublicArtifact(BATCH);
+  const reportDigest = sha256HexBytes(canonicalBytes(REPORT));
+  await rm(path.join(directory, "public", `sha256-${reportDigest.slice(2)}.json`));
+
+  received.length = 0;
+  await assert.rejects(store.retryPending(), /Unreadable local artifacts during retry/);
+
+  assert.deepEqual(received, [canonicalBytes(BATCH)]);
+  const ledger = await readLedger(directory);
+  assert.equal(ledger[sha256HexBytes(canonicalBytes(BATCH))].attempts, 2);
+  assert.equal(ledger[reportDigest].attempts, 1);
+});
+
 test("malformed and unversioned public values are rejected before local or remote writes", async () => {
   const directory = await makeDirectory();
   let remoteCalls = 0;
@@ -448,9 +473,12 @@ test("separate Node processes cannot lose independent replication ledger entries
   const script = `
     import { writeFile, readdir } from "node:fs/promises";
     import path from "node:path";
-    import { ReplicatingContentStore } from ${JSON.stringify(storeUrl)};
-    import { sha256HexBytes } from ${JSON.stringify(canonicalUrl)};
-    import { cidV1FromSha256Hex } from ${JSON.stringify(cidUrl)};
+    const storeModule = await import(${JSON.stringify(storeUrl)});
+    const { ReplicatingContentStore } = storeModule.default ?? storeModule;
+    const canonicalModule = await import(${JSON.stringify(canonicalUrl)});
+    const { sha256HexBytes } = canonicalModule.default ?? canonicalModule;
+    const cidModule = await import(${JSON.stringify(cidUrl)});
+    const { cidV1FromSha256Hex } = cidModule.default ?? cidModule;
     const root = process.env.CANARY_TEST_ROOT;
     const name = process.env.CANARY_TEST_NAME;
     const artifact = JSON.parse(Buffer.from(process.env.CANARY_TEST_ARTIFACT, "base64url").toString("utf8"));
