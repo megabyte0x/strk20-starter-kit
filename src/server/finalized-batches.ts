@@ -48,6 +48,22 @@ export interface FinalizedSignalBatchRecord {
   event: FinalizedBatchAnchoredEvent;
 }
 
+export interface BatchReceiptExpectation {
+  helperAddress: FeltInput;
+  artifact: SignedSignalBatchArtifact;
+  artifactSha256: string;
+}
+
+export interface MatchedBatchAnchoredReceipt {
+  transactionHash: string;
+  event: BatchAnchoredEventInput;
+}
+
+export interface FinalizeAcceptedSignalBatchInput extends BatchReceiptExpectation {
+  artifactCid: string;
+  receipt: unknown;
+}
+
 interface FinalizedSignalLedger {
   version: "canary-finalized-signal-ledger-v1";
   entries: FinalizedSignalBatchRecord[];
@@ -167,6 +183,127 @@ function emptyLedger(): FinalizedSignalLedger {
 
 function malformedLedger(): Error {
   return new Error("Malformed finalized batch ledger");
+}
+
+function invalidAcceptedReceipt(): Error {
+  return new Error("Receipt is not an accepted matching BatchAnchored receipt");
+}
+
+function rpcRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function matchingReceiptFelt(
+  value: unknown,
+  expected: string,
+  label: string,
+  maximum: bigint = STARK_FIELD_PRIME - 1n,
+): boolean {
+  try {
+    return normalizeFelt(value as FeltInput, label, maximum) === expected;
+  } catch {
+    return false;
+  }
+}
+
+const BATCH_ANCHORED_SELECTOR =
+  "0x22bdc51ddf143e4381e33dac6756446090c746a801c5db7f663aaeef2e885f1";
+
+/**
+ * Match the exact accepted helper event that authorizes finalization.
+ * Receipt objects remain `unknown` so malformed RPC payloads fail closed.
+ */
+export function matchAcceptedBatchAnchoredReceipt(
+  receiptInput: unknown,
+  expected: BatchReceiptExpectation,
+): MatchedBatchAnchoredReceipt {
+  try {
+    const receipt = rpcRecord(receiptInput);
+    if (
+      receipt === null ||
+      receipt.execution_status !== "SUCCEEDED" ||
+      (receipt.finality_status !== "ACCEPTED_ON_L1" &&
+        receipt.finality_status !== "ACCEPTED_ON_L2") ||
+      !Array.isArray(receipt.events) ||
+      !validSignedArtifact(expected.artifact)
+    ) {
+      throw invalidAcceptedReceipt();
+    }
+
+    const helperAddress = normalizeNonzeroFelt(expected.helperAddress, "helper address");
+    const transactionHash = normalizeNonzeroFelt(
+      receipt.transaction_hash as FeltInput,
+      "transaction hash",
+    );
+    const artifactSha256 = sha256Hex(expected.artifact);
+    if (expected.artifactSha256 !== artifactSha256) {
+      throw invalidAcceptedReceipt();
+    }
+    const [batchHigh, batchLow] = normalizedDigestPair(artifactSha256);
+    const [previousHigh, previousLow] = expected.artifact.batch.previousBatchSha256
+      ? normalizedDigestPair(expected.artifact.batch.previousBatchSha256)
+      : (["0x0", "0x0"] as const);
+    const sequence = `0x${expected.artifact.batch.sequence.toString(16)}`;
+
+    const matches: BatchAnchoredEventInput[] = [];
+    for (const eventInput of receipt.events) {
+      const event = rpcRecord(eventInput);
+      if (
+        event === null ||
+        !Array.isArray(event.keys) ||
+        !Array.isArray(event.data) ||
+        event.keys.length !== 2 ||
+        event.data.length !== 4
+      ) {
+        continue;
+      }
+      if (
+        !matchingReceiptFelt(event.from_address, helperAddress, "event emitter") ||
+        !matchingReceiptFelt(event.keys[0], BATCH_ANCHORED_SELECTOR, "event selector") ||
+        !matchingReceiptFelt(event.keys[1], sequence, "event sequence", U64_MAX) ||
+        !matchingReceiptFelt(event.data[0], batchHigh, "event digest", U128_MAX) ||
+        !matchingReceiptFelt(event.data[1], batchLow, "event digest", U128_MAX) ||
+        !matchingReceiptFelt(event.data[2], previousHigh, "event previous digest", U128_MAX) ||
+        !matchingReceiptFelt(event.data[3], previousLow, "event previous digest", U128_MAX)
+      ) {
+        continue;
+      }
+      matches.push({
+        emitter: event.from_address as FeltInput,
+        sequence: event.keys[1] as FeltInput,
+        batchSha256High: event.data[0] as FeltInput,
+        batchSha256Low: event.data[1] as FeltInput,
+        previousBatchSha256High: event.data[2] as FeltInput,
+        previousBatchSha256Low: event.data[3] as FeltInput,
+      });
+    }
+
+    if (matches.length !== 1) throw invalidAcceptedReceipt();
+    return { transactionHash, event: matches[0] };
+  } catch (error) {
+    if (error instanceof Error && error.message === invalidAcceptedReceipt().message) {
+      throw error;
+    }
+    throw invalidAcceptedReceipt();
+  }
+}
+
+/** Finalize only after the pure matcher proves accepted on-chain evidence. */
+export async function finalizeAcceptedSignalBatch(
+  store: Pick<FileFinalizedBatchStore, "finalize">,
+  input: FinalizeAcceptedSignalBatchInput,
+): Promise<string> {
+  const matched = matchAcceptedBatchAnchoredReceipt(input.receipt, input);
+  await store.finalize({
+    artifact: input.artifact,
+    artifactSha256: input.artifactSha256,
+    artifactCid: input.artifactCid,
+    transactionHash: matched.transactionHash,
+    event: matched.event,
+  });
+  return matched.transactionHash;
 }
 
 function validSignedArtifact(value: unknown): value is SignedSignalBatchArtifact {

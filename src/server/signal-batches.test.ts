@@ -1,15 +1,47 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, test } from "node:test";
+import { ec } from "starknet";
+import { signalBatchAttestationMessage } from "@/domain/availability";
 import { canonicalJson, sha256Hex } from "@/domain/canonical";
+import { cidV1FromSha256Hex } from "@/domain/cid";
+import { verifyStarkSignature } from "@/domain/signatures";
 import type {
   DatabaseState,
   SignalBatch,
   SignedSignalBatchArtifact,
   VoteRecord,
 } from "@/domain/types";
-import { assembleSignalBatch } from "./signal-batches";
+import {
+  FileSignalBatchStageStore,
+  assertOperatorAttestationPublicKey,
+  assembleSignalBatch,
+  buildSignalBatchAnchorCall,
+  decideSignalBatchSequence,
+  deriveOperatorAttestationPublicKey,
+  signSignalBatch,
+} from "./signal-batches";
 
 const GENERATED_AT = "2026-07-28T18:00:00.000Z";
+const OPERATOR_PRIVATE_KEY = "0x123456789";
+const temporaryDirectories: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(
+    temporaryDirectories.splice(0).map(async (directory) => {
+      const { rm } = await import("node:fs/promises");
+      await rm(directory, { recursive: true });
+    }),
+  );
+});
+
+async function makeDirectory(): Promise<string> {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "canary-batch-stage-test-"));
+  temporaryDirectories.push(directory);
+  return directory;
+}
 
 function previousArtifact(): SignedSignalBatchArtifact {
   return {
@@ -331,4 +363,128 @@ test("fails closed for complete but invalid proof data while omitting legacy row
     () => assembleSignalBatch(invalid, null, GENERATED_AT),
     /invalid vote proof/i,
   );
+});
+
+test("derives the real Stark public key and emits a minimal valid attestation", () => {
+  const batch = assembleSignalBatch(state(), null, GENERATED_AT);
+  const publicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
+  const artifact = signSignalBatch(batch, OPERATOR_PRIVATE_KEY);
+
+  assert.equal(publicKey, `0x${BigInt(ec.starkCurve.getStarkKey(OPERATOR_PRIVATE_KEY)).toString(16)}`);
+  assert.equal(
+    verifyStarkSignature(
+      publicKey,
+      signalBatchAttestationMessage(batch),
+      artifact.attestation,
+    ),
+    true,
+  );
+  assert.match(artifact.attestation.r, /^0x(?:0|[1-9a-f][0-9a-f]*)$/);
+  assert.match(artifact.attestation.s, /^0x(?:0|[1-9a-f][0-9a-f]*)$/);
+  assert.equal(assertOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY, `0X000${publicKey.slice(2).toUpperCase()}`), publicKey);
+  assert.throws(
+    () => assertOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY, "0x123"),
+    /operator attestation public key mismatch/i,
+  );
+});
+
+test("atomically stages and reuses the exact signed artifact", async () => {
+  const directory = await makeDirectory();
+  const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
+  const store = new FileSignalBatchStageStore(directory, "0X000ABC", operatorPublicKey);
+  const artifact = signSignalBatch(
+    assembleSignalBatch(state(), null, GENERATED_AT),
+    OPERATOR_PRIVATE_KEY,
+  );
+  const digest = sha256Hex(artifact);
+  const first = await store.stage(
+    artifact,
+    cidV1FromSha256Hex(digest),
+    null,
+  );
+
+  assert.deepEqual(await store.load(null), first);
+  assert.equal(first.artifactSha256, digest);
+  assert.equal(first.artifactCid, cidV1FromSha256Hex(digest));
+  assert.equal(first.helperAddress, "0xabc");
+  assert.equal(first.operatorAttestationPublicKey, operatorPublicKey);
+  assert.equal(
+    await readFile(path.join(directory, "batches", "staged.json"), "utf8"),
+    canonicalJson(first),
+  );
+
+  const later = signSignalBatch(
+    assembleSignalBatch(state(), null, "2026-07-28T18:01:00.000Z"),
+    OPERATOR_PRIVATE_KEY,
+  );
+  assert.deepEqual(
+    await store.stage(later, cidV1FromSha256Hex(sha256Hex(later)), null),
+    first,
+  );
+  await store.clearExact(digest);
+  assert.equal(await store.load(null), null);
+});
+
+test("rejects staged mutation, corruption, and finalized-link mismatch", async () => {
+  const directory = await makeDirectory();
+  const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
+  const store = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
+  const artifact = signSignalBatch(
+    assembleSignalBatch(state(), null, GENERATED_AT),
+    OPERATOR_PRIVATE_KEY,
+  );
+  await store.stage(artifact, cidV1FromSha256Hex(sha256Hex(artifact)), null);
+  const stagePath = path.join(directory, "batches", "staged.json");
+  const parsed = JSON.parse(await readFile(stagePath, "utf8")) as Record<string, unknown>;
+  parsed.artifactSha256 = `0x${"ff".repeat(32)}`;
+  await writeFile(stagePath, canonicalJson(parsed));
+  await assert.rejects(store.load(null), /malformed staged signal batch/i);
+
+  await writeFile(stagePath, "{not-json");
+  await assert.rejects(store.load(null), /malformed staged signal batch/i);
+
+  const otherDirectory = await makeDirectory();
+  const otherStore = new FileSignalBatchStageStore(otherDirectory, "0xabc", operatorPublicKey);
+  await otherStore.stage(artifact, cidV1FromSha256Hex(sha256Hex(artifact)), null);
+  await assert.rejects(
+    otherStore.load(previousArtifact()),
+    /staged signal batch does not follow latest finalized artifact/i,
+  );
+});
+
+test("rejects an invalid operator attestation before the first stage write", async () => {
+  const directory = await makeDirectory();
+  const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
+  const store = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
+  const forged = signSignalBatch(
+    assembleSignalBatch(state(), null, GENERATED_AT),
+    OPERATOR_PRIVATE_KEY,
+  );
+  forged.attestation.s = "0x1";
+
+  await assert.rejects(
+    store.stage(forged, cidV1FromSha256Hex(sha256Hex(forged)), null),
+    /invalid staged signal batch attestation/i,
+  );
+  assert.equal(await store.load(null), null);
+});
+
+test("selects only normal or one-ahead recovery and rejects divergence", () => {
+  assert.equal(decideSignalBatchSequence(5, 5), "submit");
+  assert.equal(decideSignalBatchSequence(6, 5), "recover");
+  assert.throws(() => decideSignalBatchSequence(4, 5), /reconciliation/i);
+  assert.throws(() => decideSignalBatchSequence(7, 5), /reconciliation/i);
+});
+
+test("builds exactly one anchor_batch call with the exact three-felt calldata", () => {
+  const digest = `0x${"11".repeat(16)}${"22".repeat(16)}`;
+  assert.deepEqual(buildSignalBatchAnchorCall("0X000ABC", 5, digest), {
+    contractAddress: "0xabc",
+    entrypoint: "anchor_batch",
+    calldata: [
+      "0x5",
+      `0x${"11".repeat(16)}`,
+      `0x${"22".repeat(16)}`,
+    ],
+  });
 });

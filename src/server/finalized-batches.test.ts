@@ -12,6 +12,8 @@ import { cidV1FromSha256Hex, feltPairFromSha256Hex } from "@/domain/cid";
 import type { SignedSignalBatchArtifact } from "@/domain/types";
 import {
   FileFinalizedBatchStore,
+  finalizeAcceptedSignalBatch,
+  matchAcceptedBatchAnchoredReceipt,
   type FinalizeSignalBatchInput,
 } from "./finalized-batches";
 
@@ -108,6 +110,29 @@ function finalizeInput(
   };
 }
 
+const BATCH_ANCHORED_SELECTOR =
+  "0x22bdc51ddf143e4381e33dac6756446090c746a801c5db7f663aaeef2e885f1";
+
+function acceptedReceipt(value: SignedSignalBatchArtifact): Record<string, unknown> {
+  const digest = sha256Hex(value);
+  const [high, low] = feltPairFromSha256Hex(digest);
+  const [previousHigh, previousLow] = value.batch.previousBatchSha256
+    ? feltPairFromSha256Hex(value.batch.previousBatchSha256)
+    : (["0x0", "0x0"] as const);
+  return {
+    transaction_hash: "0X00000000000000DD",
+    execution_status: "SUCCEEDED",
+    finality_status: "ACCEPTED_ON_L2",
+    events: [
+      {
+        from_address: "0X0000000000000ABC",
+        keys: [BATCH_ANCHORED_SELECTOR, rpcFelt(value.batch.sequence)],
+        data: [rpcFelt(high), rpcFelt(low), rpcFelt(previousHigh), rpcFelt(previousLow)],
+      },
+    ],
+  };
+}
+
 async function readLedger(directory: string): Promise<{
   version: string;
   entries: Array<Record<string, unknown>>;
@@ -149,6 +174,88 @@ test("latest returns only atomically finalized artifacts and round-trips normali
     ],
   });
   assert.deepEqual(await readdir(path.join(directory, "batches")), ["finalized.json"]);
+});
+
+test("matches exactly one accepted helper BatchAnchored event", () => {
+  const first = artifact(0, null);
+  assert.deepEqual(
+    matchAcceptedBatchAnchoredReceipt(acceptedReceipt(first), {
+      helperAddress: "0xabc",
+      artifact: first,
+      artifactSha256: sha256Hex(first),
+    }),
+    {
+      transactionHash: "0xdd",
+      event: finalizeInput(first).event,
+    },
+  );
+});
+
+test("rejects wrong receipt status, event identity, digest fields, field counts, and duplicates", () => {
+  const first = artifact(0, null);
+  const expected = {
+    helperAddress: "0xabc",
+    artifact: first,
+    artifactSha256: sha256Hex(first),
+  };
+  const mutateCases: Array<(receipt: any) => void> = [
+    (receipt) => { receipt.execution_status = "REVERTED"; },
+    (receipt) => { receipt.finality_status = "PRE_CONFIRMED"; },
+    (receipt) => { receipt.events[0].from_address = "0xdef"; },
+    (receipt) => { receipt.events[0].keys[0] = "0x123"; },
+    (receipt) => { receipt.events[0].keys[1] = "0x1"; },
+    (receipt) => { receipt.events[0].data[0] = "0x1"; },
+    (receipt) => { receipt.events[0].data[1] = "0x1"; },
+    (receipt) => { receipt.events[0].data[2] = "0x1"; },
+    (receipt) => { receipt.events[0].data[3] = "0x1"; },
+    (receipt) => { receipt.events[0].keys.push("0x0"); },
+    (receipt) => { receipt.events[0].data.push("0x0"); },
+    (receipt) => { receipt.events = []; },
+    (receipt) => { delete receipt.events; },
+    (receipt) => { receipt.events.push(structuredClone(receipt.events[0])); },
+  ];
+
+  for (const mutate of mutateCases) {
+    const receipt: any = acceptedReceipt(first);
+    mutate(receipt);
+    assert.throws(
+      () => matchAcceptedBatchAnchoredReceipt(receipt, expected),
+      /accepted matching BatchAnchored receipt/i,
+    );
+  }
+});
+
+test("does not expose a staged artifact as finalized before an accepted matching receipt", async () => {
+  const directory = await makeDirectory();
+  const store = finalizedStore(directory);
+  const first = artifact(0, null);
+  const input = finalizeInput(first);
+  const rejected = acceptedReceipt(first);
+  rejected.execution_status = "REVERTED";
+
+  await assert.rejects(
+    finalizeAcceptedSignalBatch(store, {
+      helperAddress: "0xabc",
+      artifact: first,
+      artifactSha256: input.artifactSha256,
+      artifactCid: input.artifactCid,
+      receipt: rejected,
+    }),
+    /accepted matching BatchAnchored receipt/i,
+  );
+  assert.equal(await store.latest(), null);
+
+  assert.equal(
+    await finalizeAcceptedSignalBatch(store, {
+      helperAddress: "0xabc",
+      artifact: first,
+      artifactSha256: input.artifactSha256,
+      artifactCid: input.artifactCid,
+      receipt: acceptedReceipt(first),
+    }),
+    "0xdd",
+  );
+  assert.deepEqual(await store.latest(), first);
 });
 
 test("serializes multiple instances sharing a ledger path without losing an append", async () => {
