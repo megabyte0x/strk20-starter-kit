@@ -24,6 +24,7 @@ export type FeltInput = string | number | bigint;
 
 export interface ReportPublishedEventInput {
   emitter: FeltInput;
+  blockNumber: number;
   transactionHash: FeltInput;
   reportIdHash: FeltInput;
   artifactSha256High: FeltInput;
@@ -33,6 +34,7 @@ export interface ReportPublishedEventInput {
 
 export interface BatchAnchoredEventInput {
   emitter: FeltInput;
+  blockNumber: number;
   sequence: FeltInput;
   artifactSha256High: FeltInput;
   artifactSha256Low: FeltInput;
@@ -106,6 +108,18 @@ function normalizeNonzeroFelt(value: FeltInput, label: string): bigint {
   return normalized;
 }
 
+function normalizeBlockNumber(value: unknown, label: string): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    Object.is(value, -0)
+  ) {
+    fail("INVALID_BLOCK_NUMBER", label);
+  }
+  return value;
+}
+
 function digestFromPair(high: FeltInput, low: FeltInput, label: string): string {
   const normalizedHigh = normalizeInteger(high, `${label}.high`, U128_MAX);
   const normalizedLow = normalizeInteger(low, `${label}.low`, U128_MAX);
@@ -159,6 +173,7 @@ async function readExactJsonArtifact(
 }
 
 interface NormalizedReportEvent {
+  blockNumber: number;
   transactionHash: string;
   reportIdHash: bigint;
   artifactSha256: string;
@@ -184,6 +199,10 @@ function normalizeReportEvents(
     }
     seen.add(key);
     return {
+      blockNumber: normalizeBlockNumber(
+        event.blockNumber,
+        `reportEvents[${index}].blockNumber`,
+      ),
       transactionHash: `0x${normalizeNonzeroFelt(
         event.transactionHash,
         `reportEvents[${index}].transactionHash`,
@@ -211,11 +230,13 @@ async function rebuildReports(
   artifact: ReleasedReportArtifact;
   releasedArtifactCid: string;
   transactionHash: string;
+  blockNumber: number;
 }>> {
   const artifacts: Array<{
     artifact: ReleasedReportArtifact;
     releasedArtifactCid: string;
     transactionHash: string;
+    blockNumber: number;
   }> = [];
   const postIds = new Set<string>();
   for (const event of events) {
@@ -241,12 +262,14 @@ async function rebuildReports(
       artifact: parsed,
       releasedArtifactCid: cidV1FromSha256Hex(event.artifactSha256),
       transactionHash: event.transactionHash,
+      blockNumber: event.blockNumber,
     });
   }
   return artifacts;
 }
 
 interface NormalizedBatchEvent {
+  blockNumber: number;
   sequence: bigint;
   artifactSha256: string;
   previousBatchSha256: string;
@@ -276,6 +299,10 @@ function normalizeBatchEvents(
     if (sequences.has(sequenceKey)) fail("DUPLICATE_BATCH_SEQUENCE", sequenceKey);
     sequences.add(sequenceKey);
     return {
+      blockNumber: normalizeBlockNumber(
+        event.blockNumber,
+        `batchEvents[${index}].blockNumber`,
+      ),
       sequence,
       artifactSha256: batchDigestFromPair(
         event.artifactSha256High,
@@ -296,6 +323,9 @@ function normalizeBatchEvents(
     }
     if (index === 0 && event.previousBatchSha256 !== ZERO_SHA256) {
       fail("BATCH_EVENT_NONZERO_GENESIS_PREVIOUS");
+    }
+    if (index > 0 && event.blockNumber < normalized[index - 1].blockNumber) {
+      fail("BATCH_BLOCK_CHRONOLOGY", `sequence=${event.sequence}`);
     }
   });
   return normalized;
@@ -398,6 +428,18 @@ export async function rebuildVerifiedFeed(
     input.verifyWalletVote,
   );
   const latestBatch = batches.at(-1)?.batch;
+  const latestBatchBlock = batchEvents.at(-1)?.blockNumber;
+
+  if (latestBatch && latestBatchBlock !== undefined) {
+    const snapshottedPostIds = new Set(
+      latestBatch.tipAggregates.map((aggregate) => aggregate.postId),
+    );
+    for (const { artifact, blockNumber } of artifacts) {
+      if (blockNumber <= latestBatchBlock && !snapshottedPostIds.has(artifact.postId)) {
+        fail("INCOMPLETE_LATEST_BATCH_SNAPSHOT", artifact.postId);
+      }
+    }
+  }
 
   const posts = artifacts.map<PublicPostDto>(({ artifact, releasedArtifactCid, transactionHash }) => {
     const votes = latestBatch?.votes.filter((vote) => vote.postId === artifact.postId) ?? [];

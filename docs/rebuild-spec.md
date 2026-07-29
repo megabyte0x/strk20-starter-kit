@@ -184,6 +184,12 @@ selector. Follow every continuation token. The reference implementation uses
 pages of 100, rejects a repeated token, and fails after 10,000 pages rather than
 silently truncating history. Provider page order is not authoritative.
 
+Every accepted event must include its RPC `block_number` as a nonnegative safe
+JSON integer. Missing, string-encoded, fractional, negative, or unsafe block
+numbers are invalid. Preserve this canonical block number unchanged on every
+`ReportPublished` and `BatchAnchored` event passed into the pure rebuild; the
+finalized-snapshot boundary depends on that provenance.
+
 The event selectors are:
 
 ```text
@@ -305,6 +311,9 @@ through a Canary API, environment convention, or repository row.
 
 Sort `BatchAnchored` events by their validated numeric sequence, then require
 one history beginning at sequence zero with no duplicates, gaps, or rewrites.
+The preserved block numbers must be nondecreasing in sequence order; a later
+batch sequence in an earlier block is invalid. Multiple batch anchors in one
+block are allowed.
 For sequence `i`, the event's artifact digest identifies the complete
 `SignedSignalBatchArtifact`, including its attestation—not merely its `batch`
 member.
@@ -401,9 +410,18 @@ The accepted report set and finalized signal snapshot have separate timing:
 - Verify the complete signed-batch chain and all of its wallet votes.
 - Use only the latest fully verified batch's `votes` and `tipAggregates` for
   displayed signals. Historical snapshots do not accumulate.
-- For a report absent from the latest snapshot, use `upvotes = 0`,
-  `downvotes = 0`, `netVotes = 0`, `tipBoost = 0`, `supportScore = 0`, and
-  `tipsOpen = true`.
+- The latest batch is a full snapshot. Its `tipAggregates` must contain one row
+  for every accepted report whose `ReportPublished.block_number` is
+  less than or equal to the latest `BatchAnchored.block_number`. A missing row
+  makes the rebuild incomplete and invalid.
+- Only a report with `ReportPublished.block_number` strictly greater than the
+  latest batch block may be absent from that snapshot. For such a provably
+  newer report, use `upvotes = 0`, `downvotes = 0`, `netVotes = 0`,
+  `tipBoost = 0`, `supportScore = 0`, and `tipsOpen = true`. The RPC event shape
+  does not prove ordering within one block, so a same-block report must have a
+  row or the rebuild fails closed.
+- With no accepted batch history, every report has zero votes, zero boost, and
+  open tips because there is no finalized snapshot boundary.
 - Ignore later Canary repository writes or API state; they are not rebuild
   inputs and cannot change this projection.
 

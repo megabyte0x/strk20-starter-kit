@@ -76,11 +76,12 @@ function releasedArtifact(
   });
 }
 
-function reportEvent(artifact: ReleasedReportArtifact) {
+function reportEvent(artifact: ReleasedReportArtifact, blockNumber = 10) {
   const digest = sha256Hex(artifact);
   const [artifactSha256High, artifactSha256Low] = feltPairFromSha256Hex(digest);
   return {
     emitter: "0x0444",
+    blockNumber,
     transactionHash: "0x1",
     reportIdHash: num.toHex(hash.starknetKeccak(artifact.reportId)),
     artifactSha256High,
@@ -132,7 +133,9 @@ function signedBatch(
     previousSignedArtifact: previous,
     generatedAt: `2026-07-28T13:0${sequence + 1}:00.000Z`,
     votes: [vote()],
-    tipAggregates: [],
+    tipAggregates: [
+      { postId: "post-1", tipBoost: 0, walletTipPoints: [], tipsOpen: true },
+    ],
     ...overrides,
   });
   return {
@@ -142,7 +145,7 @@ function signedBatch(
   };
 }
 
-function batchEvent(artifact: SignedSignalBatchArtifact) {
+function batchEvent(artifact: SignedSignalBatchArtifact, blockNumber = 10) {
   const [artifactSha256High, artifactSha256Low] = feltPairFromSha256Hex(sha256Hex(artifact))
     .map((value) => num.toHex(BigInt(value))) as [string, string];
   const previous = artifact.batch.previousBatchSha256 ?? `0x${"0".repeat(64)}`;
@@ -150,6 +153,7 @@ function batchEvent(artifact: SignedSignalBatchArtifact) {
     .map((value) => num.toHex(BigInt(value))) as [string, string];
   return {
     emitter: HELPER_ADDRESS,
+    blockNumber,
     sequence: num.toHex(artifact.batch.sequence),
     artifactSha256High,
     artifactSha256Low,
@@ -332,7 +336,7 @@ test("rejects duplicate post IDs across distinct report publications", async () 
   );
 });
 
-test("uses only the latest verified snapshot and verifies every historical vote", async () => {
+test("uses only the latest verified snapshot and defaults only a provably newer report", async () => {
   const firstReport = releasedArtifact();
   const newerReport = releasedArtifact({
     postId: "post-2",
@@ -361,8 +365,8 @@ test("uses only the latest verified snapshot and verifies every historical vote"
   const posts = await rebuildVerifiedFeed({
     helperAddress: HELPER_ADDRESS,
     operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
-    reportEvents: [reportEvent(newerReport), reportEvent(firstReport)],
-    batchEvents: [batchEvent(latestBatch), batchEvent(firstBatch)],
+    reportEvents: [reportEvent(newerReport, 12), reportEvent(firstReport, 9)],
+    batchEvents: [batchEvent(latestBatch, 11), batchEvent(firstBatch, 10)],
     sort: "new",
     fetchArtifactBytes: async (cid) => artifacts.get(cid) ?? new Uint8Array(),
     verifyWalletVote: async (candidate, typedData) => {
@@ -391,7 +395,62 @@ test("uses only the latest verified snapshot and verifies every historical vote"
   ]);
 });
 
-test("uses exact code-unit ID tie-breaks in rebuild and CanaryService Hot/New feeds", async () => {
+test("rejects a latest snapshot missing an older or same-block report row", async () => {
+  const report = releasedArtifact();
+  const incomplete = signedBatch(0, null, { votes: [], tipAggregates: [] });
+  const store = artifactStore(report, incomplete);
+
+  for (const [label, reportBlock] of [
+    ["older report", 9],
+    ["same-block report", 10],
+  ] as const) {
+    await assert.rejects(rebuildVerifiedFeed({
+      ...rebuildInput(report),
+      operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+      reportEvents: [reportEvent(report, reportBlock)],
+      batchEvents: [batchEvent(incomplete, 10)],
+      fetchArtifactBytes: async (cid) => store.get(cid) ?? new Uint8Array(),
+      verifyWalletVote: async () => true,
+    }), /INCOMPLETE_LATEST_BATCH_SNAPSHOT/, label);
+  }
+});
+
+test("rejects malformed block provenance and reversed batch chronology", async () => {
+  const report = releasedArtifact();
+  const genesis = signedBatch(0, null);
+  const second = signedBatch(1, genesis);
+  const store = artifactStore(report, genesis, second);
+  const base = {
+    ...rebuildInput(report),
+    operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+    fetchArtifactBytes: async (cid: string) => store.get(cid) ?? new Uint8Array(),
+    verifyWalletVote: async () => true,
+  };
+
+  for (const blockNumber of [-1, -0, 1.5, Number.MAX_SAFE_INTEGER + 1, "0xa"] as const) {
+    await assert.rejects(rebuildVerifiedFeed({
+      ...base,
+      reportEvents: [{
+        ...reportEvent(report),
+        blockNumber: blockNumber as unknown as number,
+      }],
+    }), /INVALID_BLOCK_NUMBER/);
+    await assert.rejects(rebuildVerifiedFeed({
+      ...base,
+      batchEvents: [{
+        ...batchEvent(genesis),
+        blockNumber: blockNumber as unknown as number,
+      }],
+    }), /INVALID_BLOCK_NUMBER/);
+  }
+
+  await assert.rejects(rebuildVerifiedFeed({
+    ...base,
+    batchEvents: [batchEvent(genesis, 11), batchEvent(second, 10)],
+  }), /BATCH_BLOCK_CHRONOLOGY/);
+});
+
+test("preserves service parity and code-unit tie-breaks at a valid same-block boundary", async () => {
   const firstReport = releasedArtifact({
     postId: "post_A",
   });
@@ -777,6 +836,7 @@ test("paginates exact helper event streams and rejects malformed RPC pages", asy
         return {
           events: [{
             from_address: HELPER_ADDRESS,
+            block_number: 12,
             transaction_hash: "0xabc",
             keys: [reportSelector, reportValue.reportIdHash],
             data: [
@@ -790,6 +850,7 @@ test("paginates exact helper event streams and rejects malformed RPC pages", asy
       return {
         events: [{
           from_address: HELPER_ADDRESS,
+          block_number: 11,
           keys: [batchSelector, num.toHex(batchValue.sequence)],
           data: [
             batchValue.artifactSha256High,
@@ -813,7 +874,9 @@ test("paginates exact helper event streams and rejects malformed RPC pages", asy
   assert.equal(collected.operatorAttestationPublicKey, OPERATOR_PUBLIC_KEY);
   assert.equal(collected.reportEvents.length, 1);
   assert.equal(collected.reportEvents[0].transactionHash, "0xabc");
+  assert.equal(collected.reportEvents[0].blockNumber, 12);
   assert.equal(collected.batchEvents.length, 1);
+  assert.equal(collected.batchEvents[0].blockNumber, 11);
   assert.equal(calls.length, 3);
   for (const call of calls) {
     assert.deepEqual(call.from_block, { block_number: 0 });
@@ -837,6 +900,7 @@ test("paginates exact helper event streams and rejects malformed RPC pages", asy
         : {
             events: [{
               from_address: HELPER_ADDRESS,
+              block_number: 10,
               keys: [batchSelector, "0x00"],
               data: ["0x1", "0x2", "0x0", "0x0"],
             }],
@@ -844,6 +908,31 @@ test("paginates exact helper event streams and rejects malformed RPC pages", asy
     },
     async callContract() { return [OPERATOR_PUBLIC_KEY]; },
   }, "0x444"), /NONCANONICAL_RPC_EVENT_FELT/);
+
+  for (const blockNumber of [
+    undefined,
+    -1,
+    -0,
+    1.5,
+    Number.MAX_SAFE_INTEGER + 1,
+    "10",
+  ] as const) {
+    await assert.rejects(collectRebuildChainData({
+      async getEvents(filter) {
+        return filter.keys[0][0] === reportSelector
+          ? { events: [] }
+          : {
+              events: [{
+                from_address: HELPER_ADDRESS,
+                ...(blockNumber === undefined ? {} : { block_number: blockNumber }),
+                keys: [batchSelector, "0x0"],
+                data: ["0x1", "0x2", "0x0", "0x0"],
+              }],
+            };
+      },
+      async callContract() { return [OPERATOR_PUBLIC_KEY]; },
+    }, "0x444"), /INVALID_RPC_EVENT_BLOCK_NUMBER/);
+  }
 });
 
 test("rejects failed or malformed IPFS gateway responses", async () => {
@@ -887,6 +976,7 @@ test("writes only after exact RPC wallet verification succeeds", async () => {
         ? {
             events: [{
               from_address: HELPER_ADDRESS,
+              block_number: 10,
               transaction_hash: "0x1",
               keys: [reportSelector, reportValue.reportIdHash],
               data: [
@@ -899,6 +989,7 @@ test("writes only after exact RPC wallet verification succeeds", async () => {
         : {
             events: [{
               from_address: HELPER_ADDRESS,
+              block_number: 10,
               keys: [batchSelector, num.toHex(batchValue.sequence)],
               data: [
                 batchValue.artifactSha256High,

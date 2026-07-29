@@ -119,9 +119,22 @@ export function parseRebuildFeedArgs(argv: readonly string[]): RebuildFeedOption
 
 interface RpcEvent {
   fromAddress: string;
+  blockNumber: number;
   transactionHash?: string;
   keys: string[];
   data: string[];
+}
+
+function parseRpcBlockNumber(value: unknown): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    Object.is(value, -0)
+  ) {
+    throw new Error("INVALID_RPC_EVENT_BLOCK_NUMBER");
+  }
+  return value;
 }
 
 function parseRpcEvent(value: unknown, helperAddress: string): RpcEvent {
@@ -132,6 +145,7 @@ function parseRpcEvent(value: unknown, helperAddress: string): RpcEvent {
   const fromAddress = normalizedFelt(event.from_address, "RPC_EVENT_EMITTER", true);
   if (event.from_address !== fromAddress) throw new Error("NONCANONICAL_RPC_EVENT_FELT");
   if (fromAddress !== helperAddress) throw new Error("RPC_EVENT_HELPER_MISMATCH");
+  const acceptedBlockNumber = parseRpcBlockNumber(event.block_number);
   const transactionHash = event.transaction_hash === undefined
     ? undefined
     : normalizedFelt(event.transaction_hash, "RPC_EVENT_TRANSACTION_HASH", true);
@@ -148,7 +162,7 @@ function parseRpcEvent(value: unknown, helperAddress: string): RpcEvent {
     if (part !== normalized) throw new Error("NONCANONICAL_RPC_EVENT_FELT");
     return normalized;
   });
-  return { fromAddress, transactionHash, keys, data };
+  return { fromAddress, blockNumber: acceptedBlockNumber, transactionHash, keys, data };
 }
 
 async function allEvents(
@@ -224,6 +238,7 @@ export async function collectRebuildChainData(
     }
     return {
       emitter: event.fromAddress,
+      blockNumber: event.blockNumber,
       transactionHash: event.transactionHash,
       reportIdHash: event.keys[1],
       artifactSha256High: event.data[0],
@@ -241,6 +256,7 @@ export async function collectRebuildChainData(
     }
     return {
       emitter: event.fromAddress,
+      blockNumber: event.blockNumber,
       sequence: event.keys[1],
       artifactSha256High: event.data[0],
       artifactSha256Low: event.data[1],
