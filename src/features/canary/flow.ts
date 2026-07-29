@@ -1,9 +1,145 @@
 import type { AsyncStatus, FlowStep } from "./types";
+import { sha256CanonicalJson } from "./crypto";
+import type {
+  ConfirmationKind,
+  PublicReportPackage,
+  ReleasedReportArtifact,
+  StarkSignature,
+} from "@/domain/types";
 
 export interface FlowTransition {
   step: FlowStep;
   status: AsyncStatus;
   message: string;
+}
+
+export interface PublicationRetry {
+  readonly artifact: ReleasedReportArtifact;
+  readonly artifactSha256: string;
+  readonly acceptedTransactionHash?: string;
+  readonly pendingTransactionHash?: string;
+}
+
+interface PublicationSources {
+  randomUUID: () => string;
+  now: () => Date;
+  sha256Canonical: (value: unknown) => Promise<string>;
+}
+
+const defaultPublicationSources: PublicationSources = {
+  randomUUID: () => crypto.randomUUID(),
+  now: () => new Date(),
+  sha256Canonical: sha256CanonicalJson,
+};
+
+export async function createPublicationRetry(
+  input: {
+    reportId: string;
+    organizationId: string;
+    reportHash: string;
+    authorPublicKey: string;
+    releaseSignature: StarkSignature;
+    confirmationKind: ConfirmationKind;
+    publicPackage: PublicReportPackage;
+  },
+  sources: Partial<PublicationSources> = defaultPublicationSources,
+): Promise<PublicationRetry> {
+  const postId = (sources.randomUUID ?? defaultPublicationSources.randomUUID)();
+  const publishedAt = (sources.now ?? defaultPublicationSources.now)().toISOString();
+  const artifact: ReleasedReportArtifact = {
+    version: "canary-released-report-v1",
+    postId,
+    reportId: input.reportId,
+    organizationId: input.organizationId,
+    reportHash: input.reportHash,
+    authorPublicKey: input.authorPublicKey,
+    releaseSignature: input.releaseSignature,
+    publishedAt,
+    confirmationKind: input.confirmationKind,
+    publicPackage: input.publicPackage,
+  };
+  return {
+    artifact,
+    artifactSha256: await (
+      sources.sha256Canonical ?? defaultPublicationSources.sha256Canonical
+    )(artifact),
+  };
+}
+
+export function markPublicationAnchorFailed(retry: PublicationRetry): PublicationRetry {
+  return {
+    artifact: retry.artifact,
+    artifactSha256: retry.artifactSha256,
+  };
+}
+
+export interface PublicationPostPayload {
+  artifact: ReleasedReportArtifact;
+  artifactSha256: string;
+  publicationTransactionHash?: string;
+}
+
+export async function executePublicationRetry<T>(
+  retry: PublicationRetry,
+  dependencies: {
+    anchor: (retry: PublicationRetry) => Promise<string>;
+    publish: (payload: PublicationPostPayload) => Promise<T>;
+  },
+): Promise<
+  | { ok: true; retry: PublicationRetry; value: T }
+  | { ok: false; retry: PublicationRetry; error: unknown }
+> {
+  let next = retry;
+  if (retry.artifact.confirmationKind === "chain" && !retry.acceptedTransactionHash) {
+    if (!retry.pendingTransactionHash) {
+      try {
+        const acceptedTransactionHash = await dependencies.anchor(retry);
+        next = { ...retry, acceptedTransactionHash };
+      } catch (error) {
+        const anchorFailed = error && typeof error === "object" && "code" in error &&
+          error.code === "reverted";
+        const transactionHash =
+          error && typeof error === "object" && "transactionHash" in error &&
+          typeof error.transactionHash === "string"
+            ? error.transactionHash
+            : undefined;
+        return {
+          ok: false,
+          retry: anchorFailed
+            ? markPublicationAnchorFailed(retry)
+            : transactionHash
+              ? { ...retry, pendingTransactionHash: transactionHash }
+              : retry,
+          error,
+        };
+      }
+    }
+  }
+
+  try {
+    const value = await dependencies.publish({
+      artifact: next.artifact,
+      artifactSha256: next.artifactSha256,
+      publicationTransactionHash:
+        next.acceptedTransactionHash ?? next.pendingTransactionHash,
+    });
+    const publicationStatus = value !== null && typeof value === "object" &&
+      "publicationStatus" in value
+      ? value.publicationStatus
+      : undefined;
+    if (publicationStatus === "failed") {
+      next = markPublicationAnchorFailed(next);
+    } else if (publicationStatus === "anchored" && next.pendingTransactionHash) {
+      next = {
+        artifact: next.artifact,
+        artifactSha256: next.artifactSha256,
+        acceptedTransactionHash: next.pendingTransactionHash,
+      };
+    }
+    return { ok: true, retry: next, value };
+  } catch (error) {
+    return { ok: false, retry: next, error };
+  }
 }
 
 export function transition(
@@ -29,4 +165,3 @@ export function transition(
       return { step: event.step, status: "idle", message: "" };
   }
 }
-

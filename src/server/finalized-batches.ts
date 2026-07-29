@@ -642,3 +642,28 @@ export class FileFinalizedBatchStore implements FinalizedSignalReader {
     }
   }
 }
+
+/**
+ * Defers the helper key lookup until a canonical feed read, then delegates to
+ * the same fail-closed file reader used by the operator finalization path.
+ */
+export class LazyVerifiedFinalizedSignalReader implements FinalizedSignalReader {
+  private storePromise?: Promise<FileFinalizedBatchStore>;
+
+  constructor(
+    private readonly dataDirectory: string,
+    private readonly helperAddress: FeltInput,
+    private readonly readOperatorAttestationPublicKey: () => Promise<FeltInput>,
+  ) {}
+
+  async latest(): Promise<SignedSignalBatchArtifact | null> {
+    this.storePromise ??= this.readOperatorAttestationPublicKey().then(
+      (publicKey) => new FileFinalizedBatchStore(
+        this.dataDirectory,
+        this.helperAddress,
+        publicKey,
+      ),
+    );
+    return (await this.storePromise).latest();
+  }
+}

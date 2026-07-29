@@ -5,11 +5,25 @@ import path from "node:path";
 import { afterEach, test } from "node:test";
 import { sha256Hex } from "@/domain/canonical";
 import { DomainError } from "@/domain/errors";
-import type { CiphertextEnvelope, Organization, StarkSignature } from "@/domain/types";
+import { buildReleasedReportArtifact } from "@/domain/availability";
+import type {
+  CiphertextEnvelope,
+  Organization,
+  ReleasedReportArtifact,
+  SignedSignalBatchArtifact,
+  StarkSignature,
+} from "@/domain/types";
 import { CanaryService } from "./canary-service";
 import { LocalContentAddressedStore } from "./content-store";
 import { FileRepository } from "./file-repository";
-import type { ChainCommitmentVerifier, Strk20Reconciler, WalletVoteVerifier } from "./ports";
+import type {
+  ChainCommitmentVerifier,
+  ContentStore,
+  FinalizedSignalReader,
+  PublicationAnchorVerifier,
+  Strk20Reconciler,
+  WalletVoteVerifier,
+} from "./ports";
 
 const temporaryDirectories: string[] = [];
 const validSignature: StarkSignature = { r: "0x1", s: "0x1" };
@@ -24,6 +38,10 @@ async function fixture(options: {
   reconciler?: Strk20Reconciler;
   commitmentVerifier?: ChainCommitmentVerifier;
   walletVoteVerifier?: WalletVoteVerifier;
+  publicationAnchorVerifier?: PublicationAnchorVerifier;
+  finalizedSignalReader?: FinalizedSignalReader;
+  contentStore?: ContentStore;
+  mode?: "real" | "demo";
 } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "canary-test-"));
   temporaryDirectories.push(directory);
@@ -51,7 +69,7 @@ async function fixture(options: {
   };
   const service = new CanaryService({
     repository,
-    contentStore: new LocalContentAddressedStore(path.join(directory, "cas")),
+    contentStore: options.contentStore ?? new LocalContentAddressedStore(path.join(directory, "cas")),
     commitmentVerifier,
     reconciler,
     walletVoteVerifier: options.walletVoteVerifier ?? {
@@ -68,9 +86,19 @@ async function fixture(options: {
       amount: "0x1",
     },
     availabilityConfig: {
-      mode: "real",
+      mode: options.mode ?? "real",
       publicationHelperAddress:
         "0x0000000000000000000000000000000000000000000000000000000000000444",
+    },
+    publicationAnchorVerifier: options.publicationAnchorVerifier ?? {
+      async verifyReportPublished() {
+        return { status: "accepted" };
+      },
+    },
+    finalizedSignalReader: options.finalizedSignalReader ?? {
+      async latest() {
+        return null;
+      },
     },
     now: options.now,
     signatureVerifier: (_publicKey, _messageHash, signature) => signature.s === "0x1",
@@ -78,7 +106,7 @@ async function fixture(options: {
   return { directory, organization, repository, service };
 }
 
-async function publishedFixture(options: Parameters<typeof fixture>[0] = {}) {
+async function submittedFixture(options: Parameters<typeof fixture>[0] = {}) {
   const context = await fixture(options);
   const envelope: CiphertextEnvelope = {
     version: "canary-envelope-v1",
@@ -97,21 +125,68 @@ async function publishedFixture(options: Parameters<typeof fixture>[0] = {}) {
     commitmentTransactionHash: "0x111",
     envelope,
   });
+  return { ...context, envelope, report };
+}
+
+async function publishedFixture(options: Parameters<typeof fixture>[0] = {}) {
+  const context = await submittedFixture(options);
+  const { report } = context;
+  const artifact = buildReleasedReportArtifact({
+      postId: "post-1",
+      reportId: report.id,
+      organizationId: context.organization.id,
+      reportHash: report.reportHash,
+      authorPublicKey: report.authorPublicKey,
+      releaseSignature: validSignature,
+      publishedAt: "2026-07-29T00:00:00.000Z",
+      confirmationKind: options.mode === "demo" ? "demo" : "chain",
+      publicPackage: {
+      title: "Released report",
+      summary: "Summary",
+      body: "Deliberately public body",
+      evidence: [{ label: "Evidence", content: "Deliberately public evidence" }],
+      },
+    });
   const post = await context.service.publishReport({
     reportId: report.id,
+    artifact,
+    artifactSha256: sha256Hex(artifact),
+    publicationTransactionHash: options.mode === "demo" ? undefined : "0x222",
+  });
+  return { ...context, post, artifact };
+}
+
+function expectDomainCode(code: DomainError["code"]) {
+  return (error: unknown) => error instanceof DomainError && error.code === code;
+}
+
+function publicationInput(
+  overrides: Partial<ReleasedReportArtifact> = {},
+  publicationTransactionHash: string | undefined = "0x222",
+) {
+  const artifact = buildReleasedReportArtifact({
+    postId: "client-post-1",
+    reportId: "report-1",
+    organizationId: "org-1",
+    reportHash: "0x123456",
+    authorPublicKey: "0xabc",
+    releaseSignature: validSignature,
+    publishedAt: "2026-07-29T00:00:00.000Z",
+    confirmationKind: "chain",
     publicPackage: {
       title: "Released report",
       summary: "Summary",
       body: "Deliberately public body",
       evidence: [{ label: "Evidence", content: "Deliberately public evidence" }],
     },
-    signature: validSignature,
+    ...overrides,
   });
-  return { ...context, envelope, report, post };
-}
-
-function expectDomainCode(code: DomainError["code"]) {
-  return (error: unknown) => error instanceof DomainError && error.code === code;
+  return {
+    reportId: artifact.reportId,
+    artifact,
+    artifactSha256: sha256Hex(artifact),
+    publicationTransactionHash,
+  };
 }
 
 test("release requires confirmation and becomes immutable immediately", async () => {
@@ -139,29 +214,290 @@ test("release requires confirmation and becomes immutable immediately", async ()
     });
   });
   await assert.rejects(
-    service.publishReport({
+    service.publishReport(publicationInput({
       reportId: "pending-report",
+      reportHash: "0x123",
       publicPackage: { title: "A", summary: "B", body: "C", evidence: [] },
-      signature: validSignature,
-    }),
+    })),
     expectDomainCode("CONFLICT"),
   );
 
   const published = await publishedFixture();
   const same = await published.service.publishReport({
     reportId: published.report.id,
-    publicPackage: published.post.publicPackage,
-    signature: validSignature,
+    artifact: published.artifact,
+    artifactSha256: sha256Hex(published.artifact),
+    publicationTransactionHash: "0x222",
   });
   assert.equal(same.id, published.post.id);
+  const replacement = {
+    ...published.artifact,
+    publicPackage: { ...published.post.publicPackage, body: "Replaced" },
+  };
   await assert.rejects(
     published.service.publishReport({
       reportId: published.report.id,
-      publicPackage: { ...published.post.publicPackage, body: "Replaced" },
-      signature: validSignature,
+      artifact: replacement,
+      artifactSha256: sha256Hex(replacement),
+      publicationTransactionHash: "0x222",
     }),
-    expectDomainCode("CONFLICT"),
+    expectDomainCode("DUPLICATE_REPORT_PUBLICATION"),
   );
+});
+
+test("a pending publication candidate preserves client values, excludes the feed, and anchors only on exact retry", async () => {
+  const outcomes: Array<"pending" | "accepted"> = ["pending", "accepted"];
+  const verified: Parameters<PublicationAnchorVerifier["verifyReportPublished"]>[0][] = [];
+  const context = await submittedFixture({
+    publicationAnchorVerifier: {
+      async verifyReportPublished(input) {
+        verified.push(input);
+        return { status: outcomes.shift() ?? "accepted" };
+      },
+    },
+  });
+  const input = publicationInput();
+
+  const pending = await context.service.publishReport(input);
+  assert.equal(pending.id, input.artifact.postId);
+  assert.equal(pending.publishedAt, input.artifact.publishedAt);
+  assert.equal(pending.publicationStatus, "pending");
+  let state = await context.repository.read();
+  assert.deepEqual(state.posts[0].releaseArtifact, input.artifact);
+  assert.equal(state.posts[0].releaseArtifactSha256, input.artifactSha256);
+  assert.equal(state.posts[0].anchorTransactionHash, "0x222");
+  assert.equal(state.posts[0].publicationStatus, "pending");
+  assert.deepEqual(await context.service.listFeed(), []);
+  await assert.rejects(
+    context.service.getPublicPost(input.artifact.postId),
+    expectDomainCode("NOT_FOUND"),
+  );
+
+  await assert.rejects(
+    context.service.publishReport({ ...input, publicationTransactionHash: "0x333" }),
+    expectDomainCode("DUPLICATE_REPORT_PUBLICATION"),
+  );
+
+  const anchored = await context.service.publishReport(input);
+  assert.equal(anchored.publicationStatus, "anchored");
+  assert.deepEqual((await context.service.listFeed()).map((post) => post.id), [input.artifact.postId]);
+  state = await context.repository.read();
+  assert.equal(state.posts[0].publicationStatus, "anchored");
+  assert.equal(state.posts[0].id, "client-post-1");
+  assert.equal(state.posts[0].publishedAt, "2026-07-29T00:00:00.000Z");
+  assert.equal(verified.length, 2);
+
+  const idempotent = await context.service.publishReport(input);
+  assert.equal(idempotent.id, anchored.id);
+  assert.equal((await context.repository.read()).posts.length, 1);
+
+  for (const conflicting of [
+    { ...input, publicationTransactionHash: "0x999" },
+    (() => {
+      const artifact = { ...input.artifact, postId: "client-post-2" };
+      return { ...input, artifact, artifactSha256: sha256Hex(artifact) };
+    })(),
+    (() => {
+      const artifact = { ...input.artifact, publishedAt: "2026-07-29T00:00:01.000Z" };
+      return { ...input, artifact, artifactSha256: sha256Hex(artifact) };
+    })(),
+  ]) {
+    await assert.rejects(
+      context.service.publishReport(conflicting),
+      expectDomainCode("DUPLICATE_REPORT_PUBLICATION"),
+    );
+  }
+});
+
+test("publication rejects an inexact complete-artifact digest before storage or receipt verification", async () => {
+  let verifierCalls = 0;
+  let artifactWrites = 0;
+  const contentDirectory = await mkdtemp(path.join(os.tmpdir(), "canary-artifact-"));
+  temporaryDirectories.push(contentDirectory);
+  const local = new LocalContentAddressedStore(path.join(contentDirectory, "cas"));
+  const contentStore: ContentStore = {
+    putEncryptedEnvelope: (envelope) => local.putEncryptedEnvelope(envelope),
+    async putPublicArtifact(artifact) {
+      artifactWrites += 1;
+      return local.putPublicArtifact(artifact);
+    },
+  };
+  const context = await submittedFixture({
+    contentStore,
+    publicationAnchorVerifier: {
+      async verifyReportPublished() {
+        verifierCalls += 1;
+        return { status: "accepted" };
+      },
+    },
+  });
+  const input = publicationInput();
+  await assert.rejects(
+    context.service.publishReport({ ...input, artifactSha256: `0x${"00".repeat(32)}` }),
+    expectDomainCode("MALFORMED_INPUT"),
+  );
+  assert.equal(verifierCalls, 0);
+  assert.equal(artifactWrites, 0);
+  assert.equal((await context.repository.read()).posts.length, 0);
+});
+
+test("a failed publication may resubmit only the same artifact with a different transaction", async () => {
+  const transactions: string[] = [];
+  const context = await submittedFixture({
+    publicationAnchorVerifier: {
+      async verifyReportPublished(input) {
+        transactions.push(input.transactionHash);
+        return input.transactionHash === "0xf1"
+          ? { status: "failed", reason: "reverted" }
+          : { status: "accepted" };
+      },
+    },
+  });
+  const failedInput = publicationInput({}, "0xf1");
+  const failed = await context.service.publishReport(failedInput);
+  assert.equal(failed.publicationStatus, "failed");
+  assert.deepEqual(await context.service.listFeed(), []);
+
+  const replacement = { ...failedInput.artifact, postId: "replacement-post" };
+  await assert.rejects(
+    context.service.publishReport({
+      ...failedInput,
+      artifact: replacement,
+      artifactSha256: sha256Hex(replacement),
+      publicationTransactionHash: "0xf2",
+    }),
+    expectDomainCode("DUPLICATE_REPORT_PUBLICATION"),
+  );
+
+  const anchored = await context.service.publishReport({
+    ...failedInput,
+    publicationTransactionHash: "0xf2",
+  });
+  assert.equal(anchored.publicationStatus, "anchored");
+  assert.deepEqual(transactions, ["0xf1", "0xf2"]);
+});
+
+test("concurrent exact retries never downgrade an anchored publication to pending", async () => {
+  let verifierCalls = 0;
+  let releaseFirst!: () => void;
+  let firstStarted!: () => void;
+  const started = new Promise<void>((resolve) => { firstStarted = resolve; });
+  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const context = await submittedFixture({
+    publicationAnchorVerifier: {
+      async verifyReportPublished() {
+        verifierCalls += 1;
+        if (verifierCalls === 1) {
+          firstStarted();
+          await firstGate;
+          return { status: "pending" };
+        }
+        return { status: "accepted" };
+      },
+    },
+  });
+  const input = publicationInput();
+  const slowPending = context.service.publishReport(input);
+  await started;
+  const accepted = await context.service.publishReport(input);
+  assert.equal(accepted.publicationStatus, "anchored");
+  releaseFirst();
+  await slowPending;
+
+  assert.equal((await context.repository.read()).posts[0].publicationStatus, "anchored");
+});
+
+test("real feed ignores live repository signals until the latest finalized snapshot includes them", async () => {
+  let latest: SignedSignalBatchArtifact | null = null;
+  const context = await publishedFixture({
+    finalizedSignalReader: { async latest() { return latest; } },
+  });
+  await context.repository.transaction((state) => {
+    state.votes.push({
+      postId: context.post.id,
+      walletId: "private-wallet-id",
+      direction: "up",
+      intentHash: "0x1",
+      verificationKind: "chain",
+      updatedAt: "2026-07-29T00:01:00.000Z",
+    });
+    state.tips.push({
+      id: "tip-live",
+      postId: context.post.id,
+      walletId: "private-wallet-id",
+      amount: "1000",
+      transactionHash: "0x333",
+      status: "confirmed",
+      reconciled: true,
+      confirmationKind: "chain",
+      createdAt: "2026-07-29T00:01:00.000Z",
+    });
+  });
+
+  let [post] = await context.service.listFeed();
+  assert.deepEqual(
+    [post.upvotes, post.downvotes, post.netVotes, post.supportScore, post.tipsOpen],
+    [0, 0, 0, 0, true],
+  );
+
+  latest = {
+    version: "canary-signed-signal-batch-v1",
+    batch: {
+      sequence: 0,
+      previousBatchSha256: null,
+      generatedAt: "2026-07-29T00:02:00.000Z",
+      votes: [
+        { postId: post.id, direction: "up", intentId: "up", walletAddress: "0x1", signature: ["0x1", "0x2"], chainId: "SN_SEPOLIA", updatedAt: "2026-07-29T00:01:00.000Z" },
+        { postId: post.id, direction: "down", intentId: "down", walletAddress: "0x2", signature: ["0x3", "0x4"], chainId: "SN_SEPOLIA", updatedAt: "2026-07-29T00:01:01.000Z" },
+      ],
+      tipAggregates: [{ postId: post.id, tipBoost: 3, walletTipPoints: [1, 2], tipsOpen: false }],
+    },
+    attestation: { r: "0x1", s: "0x2" },
+  };
+  [post] = await context.service.listFeed();
+  assert.deepEqual(
+    [post.upvotes, post.downvotes, post.netVotes, post.supportScore, post.tipsOpen],
+    [1, 1, 0, 3, false],
+  );
+
+  latest = {
+    ...latest,
+    batch: { ...latest.batch, votes: [], tipAggregates: [] },
+  };
+  [post] = await context.service.listFeed();
+  assert.deepEqual(
+    [post.upvotes, post.downvotes, post.netVotes, post.supportScore, post.tipsOpen],
+    [0, 0, 0, 0, true],
+  );
+});
+
+test("demo feed stores the artifact locally, uses live signals, and labels it non-verifiable", async () => {
+  let verifierCalls = 0;
+  const context = await publishedFixture({
+    mode: "demo",
+    publicationAnchorVerifier: {
+      async verifyReportPublished() {
+        verifierCalls += 1;
+        return { status: "accepted" };
+      },
+    },
+  });
+  await context.repository.transaction((state) => {
+    state.votes.push({
+      postId: context.post.id,
+      walletId: "demo-wallet",
+      direction: "up",
+      intentHash: "0x1",
+      verificationKind: "demo",
+      updatedAt: "2026-07-29T00:01:00.000Z",
+    });
+  });
+  const [post] = await context.service.listFeed();
+  assert.equal(post.publicationStatus, "demo");
+  assert.equal(post.confirmationKind, "demo");
+  assert.equal(post.upvotes, 1);
+  assert.equal(verifierCalls, 0);
+  assert.equal((await context.repository.read()).posts[0].releaseArtifact?.version, "canary-released-report-v1");
 });
 
 test("reader feed supports deterministic New ordering and a direct redacted post lookup", async () => {
@@ -181,6 +517,7 @@ test("reader feed supports deterministic New ordering and a direct redacted post
       publishedAt: new Date(Date.parse(post.publishedAt) + 60_000).toISOString(),
       confirmationKind: "chain",
       payoutState: "open",
+      publicationStatus: "anchored",
     });
   });
 

@@ -6,11 +6,15 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { num } from "starknet";
 import SelectWallet from "@/app/components/client/WalletHandle/SelectWallet";
 import { useStoreWallet } from "@/app/components/Wallet/walletContext";
-import { CANARY_SEPOLIA_STRK20_LANE } from "@/contracts/canaryCommitment";
+import {
+  CANARY_COMMITMENT_AMOUNT_BASE_UNITS,
+  CANARY_SEPOLIA_STRK20_LANE,
+} from "@/contracts/canaryCommitment";
 import {
   addrSTRK,
   canaryCommitmentHelperAddress,
   canaryExplorerBase,
+  canaryPublicationHelperAddress,
   canaryTipPoolAddress,
 } from "@/utils/constants";
 import { canaryApi, CanaryApiError, confirmsIrreversibleRelease, publicReportPayload } from "./api";
@@ -34,7 +38,13 @@ import {
   unlockReceipt,
   validateConfidentialReportPackage,
 } from "./crypto";
-import { transition, type FlowTransition } from "./flow";
+import {
+  createPublicationRetry,
+  executePublicationRetry,
+  transition,
+  type FlowTransition,
+  type PublicationRetry,
+} from "./flow";
 import type {
   Challenge,
   ConfirmedTransfer,
@@ -53,6 +63,7 @@ import {
   readShieldedBalances,
   signVote,
   submitReportCommitment,
+  submitReportPublication,
   submitStrk20Transfer,
   walletGate,
 } from "@/features/wallet/strk20";
@@ -249,6 +260,7 @@ export default function CanaryApp() {
   const [receiptConfirmed, setReceiptConfirmed] = useState(false);
   const [releaseText, setReleaseText] = useState("");
   const [releaseChecked, setReleaseChecked] = useState(false);
+  const [publicationRetry, setPublicationRetry] = useState<PublicationRetry | null>(null);
 
   const [reviewReports, setReviewReports] = useState<StoredReport[]>([]);
   const [reviewKey, setReviewKey] = useState<JsonWebKey | null>(null);
@@ -437,6 +449,7 @@ export default function CanaryApp() {
       return;
     }
     try {
+      setPublicationRetry(null);
       setSubmitOutcome("pending");
       setFlow((current) => transition(current, { type: "start", message: "Canonicalizing report and creating a one-report authorship key…" }));
       const canonical = canonicalizeReport({
@@ -579,39 +592,95 @@ export default function CanaryApp() {
       return;
     }
     try {
-      setFlow((current) => transition(current, { type: "start", message: "Signing the irreversible public release locally with the report authorship key…" }));
       const publicPackage = {
         title: reportHeadline(reportBody),
         summary: reportBody.slice(0, 320),
         body: reportBody,
         evidence: evidence.map((item) => ({ label: item.name, content: JSON.stringify(item) })),
       };
-      const release = await signPublicRelease(receiptPayload, publicPackage);
-      const localPost: PublicPost = {
-        id: randomId("post"),
-        reportId: storedReport.id,
-        organizationId: storedReport.organizationId,
-        headline: reportHeadline(reportBody),
-        disclosure: reportBody,
-        evidence,
-        publishedAt: nowIso(),
-        upvotes: 0,
-        downvotes: 0,
-        supportScore: 0,
-        hotRank: Date.now(),
-        token: selectedOrganization.supportedToken,
-      };
-      const post =
-        mode === "demo"
-          ? localPost
-          : await canaryApi.publishReport(storedReport.id, {
-              publicPackage,
-              signature: release.signature,
-            });
+      let retry = publicationRetry;
+      if (!retry) {
+        setFlow((current) => transition(current, { type: "start", message: "Signing the irreversible public release locally with the report authorship key…" }));
+        const release = await signPublicRelease(receiptPayload, publicPackage);
+        retry = await createPublicationRetry({
+          reportId: storedReport.id,
+          organizationId: storedReport.organizationId,
+          reportHash: storedReport.reportHash,
+          authorPublicKey: storedReport.authorPublicKey,
+          releaseSignature: release.signature,
+          confirmationKind: mode === "demo" ? "demo" : "chain",
+          publicPackage,
+        });
+        setPublicationRetry(retry);
+      }
+
+      const result = await executePublicationRetry(retry, {
+        anchor: async (candidate) => {
+          if (!walletAccount || !walletAddress) {
+            throw new Error("Connect a Wallet API 0.10+ account before publishing on-chain.");
+          }
+          if (!canaryPublicationHelperAddress) {
+            throw new Error("Publication helper is not configured.");
+          }
+          setFlow((current) => transition(current, {
+            type: "start",
+            message: "Approve the immutable released-artifact anchor in your wallet…",
+          }));
+          return submitReportPublication({
+            account: walletAccount,
+            specs: walletSpecs,
+            chain: walletChain,
+            token: selectedOrganization.supportedToken.address,
+            amount: CANARY_COMMITMENT_AMOUNT_BASE_UNITS,
+            recipient: walletAddress,
+            helper: canaryPublicationHelperAddress,
+            reportId: candidate.artifact.reportId,
+            releasedArtifactSha256: candidate.artifactSha256,
+            authorPublicKey: candidate.artifact.authorPublicKey,
+          });
+        },
+        publish: async (payload) => {
+          if (mode !== "demo") {
+            return canaryApi.publishReport(storedReport.id, payload);
+          }
+          return {
+            id: payload.artifact.postId,
+            reportId: payload.artifact.reportId,
+            organizationId: payload.artifact.organizationId,
+            headline: payload.artifact.publicPackage.title,
+            disclosure: payload.artifact.publicPackage.body,
+            evidence,
+            publishedAt: payload.artifact.publishedAt,
+            upvotes: 0,
+            downvotes: 0,
+            supportScore: 0,
+            hotRank: Date.parse(payload.artifact.publishedAt),
+            token: selectedOrganization.supportedToken,
+            publicationStatus: "demo" as const,
+          };
+        },
+      });
+      setPublicationRetry(result.retry);
+      if (!result.ok) throw result.error;
+      const post = result.value;
+      if (post.publicationStatus === "pending") {
+        setFlow((current) => transition(current, {
+          type: "succeed",
+          message: "Publication anchor is pending. Retry to recheck this same transaction; no second wallet request will be made.",
+        }));
+        return;
+      }
+      if (post.publicationStatus === "failed") {
+        setFlow((current) => transition(current, {
+          type: "fail",
+          message: "The publication anchor failed. Retry will reuse the same artifact and request a new transaction.",
+        }));
+        return;
+      }
       setStoredReport({ ...storedReport, status: "published" });
       setPosts((current) => [post, ...current.filter((item) => item.id !== post.id)]);
       setActivePostId(post.id);
-      setFlow((current) => transition(current, { type: "succeed", step: "feed", message: "Public release accepted. The disclosure is now irreversible." }));
+      setFlow((current) => transition(current, { type: "succeed", step: "feed", message: mode === "demo" ? "Local demo release stored; it is not chain-verifiable." : "Public release event verified. The disclosure is now irreversible." }));
     } catch (error) {
       setFlow((current) => transition(current, { type: "fail", message: error instanceof Error ? error.message : "Public release failed." }));
     }

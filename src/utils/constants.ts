@@ -59,6 +59,8 @@ export const canaryTipPoolAddress = process.env.NEXT_PUBLIC_CANARY_TIP_POOL_ADDR
 export const canaryCommitmentHelperAddress =
     process.env.NEXT_PUBLIC_CANARY_COMMITMENT_HELPER_ADDRESS
     ?? CANARY_SEPOLIA_STRK20_LANE.helperAddress;
+export const canaryPublicationHelperAddress =
+    process.env.NEXT_PUBLIC_CANARY_PUBLICATION_HELPER_ADDRESS ?? "";
 export const canaryStrk20PrivacyPoolAddress =
     process.env.NEXT_PUBLIC_CANARY_STRK20_POOL_ADDRESS
     ?? CANARY_SEPOLIA_STRK20_LANE.poolAddress;

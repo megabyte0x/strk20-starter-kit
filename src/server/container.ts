@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { CommitmentRuntimeConfig } from "@/contracts/canaryCommitment";
 import type { Organization } from "@/domain/types";
-import { validateAndParseAddress } from "starknet";
+import { RpcProvider, validateAndParseAddress } from "starknet";
 import {
   DemoCommitmentVerifier,
   DemoStrk20Reconciler,
@@ -13,8 +13,20 @@ import {
 import { CanaryService, type AvailabilityRuntimeConfig } from "./canary-service";
 import { LocalContentAddressedStore } from "./content-store";
 import { FileRepository } from "./file-repository";
+import { LazyVerifiedFinalizedSignalReader } from "./finalized-batches";
 import { KuboReplicationTarget } from "./ipfs-store";
-import type { ChainCommitmentVerifier, ContentStore, Strk20Reconciler, WalletVoteVerifier } from "./ports";
+import type {
+  ChainCommitmentVerifier,
+  ContentStore,
+  FinalizedSignalReader,
+  PublicationAnchorVerifier,
+  Strk20Reconciler,
+  WalletVoteVerifier,
+} from "./ports";
+import {
+  DemoPublicationAnchorVerifier,
+  StarknetPublicationAnchorVerifier,
+} from "./publication-anchor";
 import { ReplicatingContentStore } from "./replicating-store";
 
 export type AvailabilityRuntimeMode = AvailabilityRuntimeConfig["mode"];
@@ -42,6 +54,9 @@ export interface CanaryServiceFactoryOptions {
   walletVoteVerifier: WalletVoteVerifier;
   contentStore?: ContentStore;
   ipfsApiUrl?: string;
+  rpcUrl?: string;
+  publicationAnchorVerifier?: PublicationAnchorVerifier;
+  finalizedSignalReader?: FinalizedSignalReader;
   now?: () => Date;
   signatureVerifier?: ConstructorParameters<typeof CanaryService>[0]["signatureVerifier"];
 }
@@ -112,6 +127,41 @@ export function createCanaryService(options: CanaryServiceFactoryOptions): Canar
     path.join(options.dataDirectory, "canary.json"),
     options.organization,
   );
+  let provider: RpcProvider | undefined;
+  const rpcProvider = () => {
+    if (provider) return provider;
+    const rpcUrl = options.rpcUrl?.trim();
+    if (!rpcUrl) throw new Error("CANARY_SERVER_RPC_URL is required in real availability mode");
+    provider = new RpcProvider({ nodeUrl: rpcUrl });
+    return provider;
+  };
+  const publicationAnchorVerifier = options.publicationAnchorVerifier ??
+    (options.availabilityConfig.mode === "demo"
+      ? new DemoPublicationAnchorVerifier()
+      : new StarknetPublicationAnchorVerifier(rpcProvider()));
+  let finalizedSignalReader = options.finalizedSignalReader;
+  if (!finalizedSignalReader) {
+    if (options.availabilityConfig.mode === "demo") {
+      finalizedSignalReader = { async latest() { return null; } };
+    } else {
+      const helperAddress = options.availabilityConfig.publicationHelperAddress;
+      finalizedSignalReader = new LazyVerifiedFinalizedSignalReader(
+        options.dataDirectory,
+        helperAddress,
+        async () => {
+          const result = await rpcProvider().callContract({
+            contractAddress: helperAddress,
+            entrypoint: "get_operator_attestation_public_key",
+            calldata: [],
+          });
+          if (result.length !== 1 || typeof result[0] !== "string") {
+            throw new Error("Malformed publication helper operator key response");
+          }
+          return result[0];
+        },
+      );
+    }
+  }
   return new CanaryService({
     repository,
     contentStore: selectContentStore(options),
@@ -122,6 +172,8 @@ export function createCanaryService(options: CanaryServiceFactoryOptions): Canar
     chainId: options.chainId,
     commitmentConfig: options.commitmentConfig,
     availabilityConfig: options.availabilityConfig,
+    publicationAnchorVerifier,
+    finalizedSignalReader,
     now: options.now,
     signatureVerifier: options.signatureVerifier,
   });
@@ -204,6 +256,7 @@ export function getCanaryService(): CanaryService {
       ? new DemoWalletVoteVerifier()
       : new HttpWalletVoteVerifier(process.env.CANARY_WALLET_VOTE_VERIFIER_URL),
     ipfsApiUrl: process.env.CANARY_IPFS_API_URL,
+    rpcUrl: process.env.CANARY_SERVER_RPC_URL,
   });
   return service;
 }

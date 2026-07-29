@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { constants as snConstants, ec, hash, num } from "starknet";
 import { CANARY_COMMITMENT_DOMAIN } from "@/contracts/canaryCommitment";
+import { buildPublishAnchorInvoke } from "@/contracts/canaryPublication";
 import {
   buildCommitmentActions,
+  buildPublicationActions,
   buildTransferActions,
   signVote,
+  submitReportPublication,
   supportsWalletApi,
   waitForCommitmentRecorded,
   walletGate,
@@ -66,6 +69,74 @@ test("report commitment actions preserve wallet-substituted literal placeholders
       assert.ok(num.toBigInt(felt) < ec.starkCurve.CURVE.n, `${felt} must fit the Stark curve field`);
     }
   }
+});
+
+test("publication actions wrap the exact complete-artifact anchor descriptor", () => {
+  const input = {
+    token: "0x1",
+    amount: "0x2",
+    recipient: "0x3",
+    helper: "0x4",
+    reportId: "report-1",
+    releasedArtifactSha256: `0x${"11".repeat(32)}`,
+    authorPublicKey: "0x7",
+  };
+  const actions = buildPublicationActions(input);
+  assert.equal(actions.length, 3);
+  assert.deepEqual(actions[0], { type: "withdraw", token: "0x1", amount: "0x2", recipient: "0x4" });
+  assert.deepEqual(actions[1], { type: "transfer", token: "0x1", amount: "OPEN", recipient: "0x3" });
+  assert.deepEqual(actions[2], {
+    type: "invoke",
+    contract: "0x4",
+    calldata: buildPublishAnchorInvoke({
+      reportId: input.reportId,
+      releasedArtifactSha256: input.releasedArtifactSha256,
+      authorPublicKey: input.authorPublicKey,
+      token: input.token,
+      amount: input.amount,
+    }),
+  });
+});
+
+test("publication wallet helper submits one descriptor and returns only after acceptance", async () => {
+  let walletCalls = 0;
+  let waitCalls = 0;
+  const account = {
+    strk20InvokeTransaction: async (actions: unknown) => {
+      walletCalls += 1;
+      assert.deepEqual(actions, buildPublicationActions({
+        token: "0x1",
+        amount: "0x2",
+        recipient: "0x3",
+        helper: "0x4",
+        reportId: "report-1",
+        releasedArtifactSha256: `0x${"11".repeat(32)}`,
+        authorPublicKey: "0x7",
+      }));
+      return { transaction_hash: "0xabc" };
+    },
+  } as never;
+  const transactionHash = await submitReportPublication({
+    account,
+    specs: ["0.10"],
+    chain: snConstants.StarknetChainId.SN_SEPOLIA,
+    token: "0x1",
+    amount: "0x2",
+    recipient: "0x3",
+    helper: "0x4",
+    reportId: "report-1",
+    releasedArtifactSha256: `0x${"11".repeat(32)}`,
+    authorPublicKey: "0x7",
+  }, {
+    waitForTransaction: async (hash: string) => {
+      waitCalls += 1;
+      assert.equal(hash, "0xabc");
+      return { execution_status: "SUCCEEDED" };
+    },
+  });
+  assert.equal(transactionHash, "0xabc");
+  assert.equal(walletCalls, 1);
+  assert.equal(waitCalls, 1);
 });
 
 test("report commitment actions reject a zero or malformed token address", () => {

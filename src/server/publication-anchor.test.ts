@@ -1,0 +1,100 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { PublicationAnchorVerificationInput } from "./ports";
+import { StarknetPublicationAnchorVerifier } from "./publication-anchor";
+
+const INPUT: PublicationAnchorVerificationInput = {
+  transactionHash: "0xabc",
+  helperAddress: "0x444",
+  reportIdHash: "0x166ad18f48e77044b8f87c0753c69b75f06f85fc6308f1ad98218ee0b25a3a4",
+  artifactSha256: `0x${"11".repeat(16)}${"22".repeat(16)}`,
+  authorPublicKeyHash: "0x37b5dd0807c20736b239cee5eee70f0d2e4030bb2f052a300df31a259063f4a",
+};
+
+const SELECTOR = "0x1475bbca4648670d178ca8e161ea88103779fd69eb2186d2b8f4fd8712f1532";
+
+function event(overrides: Record<string, unknown> = {}) {
+  return {
+    from_address: "0x0444",
+    keys: [SELECTOR, INPUT.reportIdHash],
+    data: [`0x${"11".repeat(16)}`, `0x${"22".repeat(16)}`, INPUT.authorPublicKeyHash],
+    ...overrides,
+  };
+}
+
+function acceptedReceipt(events: unknown[] = [event()], overrides: Record<string, unknown> = {}) {
+  return {
+    transaction_hash: "0x0abc",
+    finality_status: "ACCEPTED_ON_L2",
+    execution_status: "SUCCEEDED",
+    events,
+    ...overrides,
+  };
+}
+
+async function verify(receipt: unknown, input = INPUT) {
+  return new StarknetPublicationAnchorVerifier({
+    getTransactionReceipt: async () => receipt,
+  }).verifyReportPublished(input);
+}
+
+test("an accepted publication requires exactly one normalized matching ReportPublished event", async () => {
+  assert.deepEqual(await verify(acceptedReceipt()), { status: "accepted" });
+  assert.deepEqual(await verify({ value: acceptedReceipt() }), { status: "accepted" });
+
+  const mismatches = [
+    acceptedReceipt([event({ from_address: "0x445" })]),
+    acceptedReceipt([event({ keys: ["0x999", INPUT.reportIdHash] })]),
+    acceptedReceipt([event({ keys: [SELECTOR, "0x999"] })]),
+    acceptedReceipt([event({ data: ["0x999", `0x${"22".repeat(16)}`, INPUT.authorPublicKeyHash] })]),
+    acceptedReceipt([event({ data: [`0x${"11".repeat(16)}`, `0x${"22".repeat(16)}`, "0x999"] })]),
+    acceptedReceipt([]),
+    acceptedReceipt([event(), event()]),
+  ];
+
+  for (const receipt of mismatches) {
+    const result = await verify(receipt);
+    assert.equal(result.status, "failed");
+    assert.match(result.reason ?? "", /ReportPublished event/i);
+  }
+});
+
+test("a bare or mismatched transaction hash is not publication proof", async () => {
+  assert.equal((await verify(acceptedReceipt([]))).status, "failed");
+  const mismatched = await verify(acceptedReceipt([event()], { transaction_hash: "0xdef" }));
+  assert.deepEqual(mismatched, {
+    status: "failed",
+    reason: "Receipt transaction hash does not match the publication transaction",
+  });
+});
+
+test("pending, reverted, and rejected receipt outcomes are classified without throwing", async () => {
+  const pending = await verify({ finality_status: "RECEIVED", events: [] });
+  assert.equal(pending.status, "pending");
+
+  for (const receipt of [
+    acceptedReceipt([], { execution_status: "REVERTED", revert_reason: "bad invoke" }),
+    { finality_status: "REJECTED", execution_status: "REJECTED", events: [] },
+  ]) {
+    const result = await verify(receipt);
+    assert.equal(result.status, "failed");
+  }
+
+  const unavailable = new StarknetPublicationAnchorVerifier({
+    getTransactionReceipt: async () => {
+      throw new Error("Transaction hash not found");
+    },
+  });
+  assert.equal((await unavailable.verifyReportPublished(INPUT)).status, "pending");
+});
+
+test("malformed accepted receipt event fields fail closed", async () => {
+  for (const malformed of [
+    event({ keys: [SELECTOR] }),
+    event({ data: [`0x${"11".repeat(16)}`, `0x${"22".repeat(16)}`] }),
+    event({ from_address: "not-a-felt" }),
+    null,
+  ]) {
+    assert.equal((await verify(acceptedReceipt([malformed]))).status, "failed");
+  }
+});

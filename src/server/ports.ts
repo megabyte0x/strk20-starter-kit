@@ -11,7 +11,6 @@ import type {
 
 export interface ContentStore {
   putEncryptedEnvelope(envelope: CiphertextEnvelope): Promise<{ cid: string }>;
-  putPublicPackage(value: unknown): Promise<{ cid: string }>;
   putPublicArtifact(
     artifact: ReleasedReportArtifact | SignedSignalBatchArtifact,
   ): Promise<{ cid: string }>;
@@ -24,6 +23,20 @@ export interface ReplicationTarget {
 /** Read-only public seam; staged or unaccepted batches are never visible here. */
 export interface FinalizedSignalReader {
   latest(): Promise<SignedSignalBatchArtifact | null>;
+}
+
+export interface PublicationAnchorVerificationInput {
+  transactionHash: string;
+  helperAddress: string;
+  reportIdHash: string;
+  artifactSha256: string;
+  authorPublicKeyHash: string;
+}
+
+export interface PublicationAnchorVerifier {
+  verifyReportPublished(
+    input: PublicationAnchorVerificationInput,
+  ): Promise<{ status: "accepted" | "pending" | "failed"; reason?: string }>;
 }
 
 export interface CommitmentVerification {

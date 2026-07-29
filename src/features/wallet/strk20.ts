@@ -5,6 +5,7 @@ import {
   CANARY_COMMITMENT_AMOUNT_BASE_UNITS,
   CANARY_COMMITMENT_DOMAIN,
 } from "@/contracts/canaryCommitment";
+import { buildPublishAnchorInvoke } from "@/contracts/canaryPublication";
 import {
   addrSTRK,
   canaryCommitmentHelperAddress,
@@ -306,6 +307,109 @@ export function buildCommitmentActions(input: {
       ],
     },
   ];
+}
+
+export function buildPublicationActions(input: {
+  token: string;
+  amount: string;
+  recipient: string;
+  helper: string;
+  reportId: string;
+  releasedArtifactSha256: string;
+  authorPublicKey: string;
+}): WALLET_API.STRK20_ACTION[] {
+  if (!/^0x[0-9a-f]+$/i.test(input.helper) || /^0x0+$/i.test(input.helper)) {
+    throw new Error("Publication helper is not configured.");
+  }
+  if (!/^0x[0-9a-f]+$/i.test(input.recipient) || /^0x0+$/i.test(input.recipient)) {
+    throw new Error("Publication recipient is invalid.");
+  }
+  if (!/^0x[0-9a-f]+$/i.test(input.token) || /^0x0+$/i.test(input.token)) {
+    throw new Error("Publication token address is invalid.");
+  }
+  if (!/^0x[0-9a-f]+$/i.test(input.amount) || /^0x0+$/i.test(input.amount)) {
+    throw new Error("Publication amount must be nonzero hexadecimal.");
+  }
+  const token = toWalletFelt(input.token);
+  const amount = toWalletFelt(input.amount);
+  const helper = toWalletFelt(input.helper);
+  return [
+    { type: "withdraw", token, amount, recipient: helper },
+    { type: "transfer", token, amount: "OPEN", recipient: toWalletFelt(input.recipient) },
+    {
+      type: "invoke",
+      contract: helper,
+      calldata: [...buildPublishAnchorInvoke({
+        reportId: input.reportId,
+        releasedArtifactSha256: input.releasedArtifactSha256,
+        authorPublicKey: input.authorPublicKey,
+        token,
+        amount,
+      })],
+    },
+  ];
+}
+
+interface PublicationWaiter {
+  waitForTransaction(transactionHash: string, options?: unknown): Promise<unknown>;
+}
+
+export async function submitReportPublication(
+  input: {
+    account: WalletAccountV6;
+    specs: string[];
+    chain: string;
+    token: string;
+    amount: string;
+    recipient: string;
+    helper: string;
+    reportId: string;
+    releasedArtifactSha256: string;
+    authorPublicKey: string;
+    onSubmitted?: (transactionHash: string) => void;
+  },
+  waiter?: PublicationWaiter,
+): Promise<string> {
+  const gate = walletGate({
+    account: input.account,
+    specs: input.specs,
+    chain: input.chain,
+    requiredAddress: input.helper,
+  });
+  if (!gate.ready) throw new Strk20ActionError("submission_failed", gate.message);
+
+  let transactionHash: string;
+  try {
+    const result = await input.account.strk20InvokeTransaction(
+      buildPublicationActions(input),
+    );
+    transactionHash = result.transaction_hash;
+    input.onSubmitted?.(transactionHash);
+  } catch (error) {
+    throw classifyWalletError(error);
+  }
+
+  try {
+    const receipt: any = await (
+      waiter ?? myFrontendProviders[gate.providerIndex]
+    ).waitForTransaction(transactionHash, { retries: 120, retryInterval: 3000 });
+    const value = receipt?.value ?? receipt;
+    if (value?.execution_status === "REVERTED") {
+      throw new Strk20ActionError(
+        "reverted",
+        "The publication anchor reverted on Starknet.",
+        transactionHash,
+      );
+    }
+  } catch (error) {
+    if (error instanceof Strk20ActionError) throw error;
+    throw new Strk20ActionError(
+      "confirmation_delayed",
+      "The publication anchor was submitted but confirmation is delayed.",
+      transactionHash,
+    );
+  }
+  return transactionHash;
 }
 
 export async function submitReportCommitment(input: {

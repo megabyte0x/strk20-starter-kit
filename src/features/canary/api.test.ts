@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { addrSTRK } from "@/utils/constants";
-import { confirmsIrreversibleRelease, publicReportPayload, resolveRewardTokenAddress } from "./api";
+import {
+  canaryApi,
+  confirmsIrreversibleRelease,
+  publicReportPayload,
+  resolveRewardTokenAddress,
+} from "./api";
 
 test("zero or empty reward token sentinels fall back to STRK", () => {
   assert.equal(resolveRewardTokenAddress(""), addrSTRK);
@@ -49,4 +54,52 @@ test("report submission payload omits plaintext and every receipt secret", () =>
     "reportHash",
     "reportId",
   ]);
+});
+
+test("publication client posts the complete immutable artifact, digest, and transaction hash", async () => {
+  const originalFetch = globalThis.fetch;
+  const artifact = {
+    version: "canary-released-report-v1" as const,
+    postId: "post-1",
+    reportId: "report-1",
+    organizationId: "org-1",
+    reportHash: "0x123",
+    authorPublicKey: "0x456",
+    releaseSignature: { r: "0x1", s: "0x2" },
+    publishedAt: "2026-07-29T00:00:00.000Z",
+    confirmationKind: "chain" as const,
+    publicPackage: { title: "Released", summary: "Summary", body: "Body", evidence: [] },
+  };
+  const payload = {
+    artifact,
+    artifactSha256: `0x${"11".repeat(32)}`,
+    publicationTransactionHash: "0xabc",
+  };
+  try {
+    globalThis.fetch = (async (input, init) => {
+      assert.equal(input, "/api/reports/report-1/publish");
+      assert.equal(init?.method, "POST");
+      assert.deepEqual(JSON.parse(String(init?.body)), payload);
+      return new Response(JSON.stringify({
+        id: "post-1",
+        reportId: "report-1",
+        organizationId: "org-1",
+        publicPackage: artifact.publicPackage,
+        publishedAt: artifact.publishedAt,
+        upvotes: 0,
+        downvotes: 0,
+        netVotes: 0,
+        supportScore: 0,
+        hotScore: 1,
+        tipsOpen: true,
+        publicationStatus: "anchored",
+      }), { status: 201, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+
+    const post = await canaryApi.publishReport("report-1", payload);
+    assert.equal(post.id, "post-1");
+    assert.equal(post.publicationStatus, "anchored");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

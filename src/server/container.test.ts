@@ -1,12 +1,42 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ContentStore } from "./ports";
+import type { Organization } from "@/domain/types";
 import { LocalContentAddressedStore } from "./content-store";
 import { ReplicatingContentStore } from "./replicating-store";
 import {
   buildAvailabilityRuntimeConfig,
+  createCanaryService,
   selectContentStore,
 } from "./container";
+
+const organization: Organization = {
+  id: "org-1",
+  name: "Test",
+  slug: "test",
+  encryptionPublicKey: "0x1",
+  rewardTokenAddress: "0x2",
+  rewardTokenSymbol: "TST",
+  minimumTip: "1",
+  active: true,
+  createdAt: "2026-07-29T00:00:00.000Z",
+};
+
+function serviceOptions(mode: "real" | "demo") {
+  return {
+    dataDirectory: "/tmp/canary-container-service",
+    organization,
+    serverSecret: "test-secret-with-at-least-thirty-two-characters",
+    chainId: "SN_SEPOLIA",
+    commitmentConfig: { chainId: "SN_SEPOLIA" as const, helperAddress: "0x3", tokenAddress: "0x2", amount: "0x1" },
+    availabilityConfig: mode === "real"
+      ? { mode: "real" as const, publicationHelperAddress: "0x4" }
+      : { mode: "demo" as const },
+    commitmentVerifier: { async verify() { return { kind: "chain" as const, status: "confirmed" as const }; } },
+    reconciler: { async reconcile() { return { kind: "chain" as const, transactionStatus: "confirmed" as const, reconciled: true }; } },
+    walletVoteVerifier: { async verify() { return { kind: "chain" as const, valid: true }; } },
+  };
+}
 
 const serverHelper = "CANARY_PUBLICATION_HELPER_ADDRESS";
 const browserHelper = "NEXT_PUBLIC_CANARY_PUBLICATION_HELPER_ADDRESS";
@@ -103,9 +133,6 @@ test("an explicitly injected content store overrides IPFS configuration", () => 
     async putEncryptedEnvelope() {
       return { cid: "injected-encrypted" };
     },
-    async putPublicPackage() {
-      return { cid: "injected-package" };
-    },
     async putPublicArtifact() {
       return { cid: "injected-artifact" };
     },
@@ -119,4 +146,12 @@ test("an explicitly injected content store overrides IPFS configuration", () => 
     }),
     injected,
   );
+});
+
+test("real service construction requires an RPC source while demo uses explicit local adapters", () => {
+  assert.throws(
+    () => createCanaryService(serviceOptions("real")),
+    /CANARY_SERVER_RPC_URL is required/,
+  );
+  assert.doesNotThrow(() => createCanaryService(serviceOptions("demo")));
 });

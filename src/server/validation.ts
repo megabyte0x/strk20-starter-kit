@@ -1,11 +1,31 @@
 import { malformed } from "@/domain/errors";
+import { isReleasedReportArtifactStructure } from "@/domain/availability";
 import type {
   CiphertextEnvelope,
   PublicEvidence,
   PublicReportPackage,
+  ReleasedReportArtifact,
   StarkSignature,
   VoteDirection,
 } from "@/domain/types";
+
+function exactKeys(
+  value: Record<string, unknown>,
+  expected: readonly string[],
+  field: string,
+): void {
+  const keys = Reflect.ownKeys(value);
+  const allowed = new Set(expected);
+  if (
+    keys.length !== expected.length ||
+    keys.some((key) =>
+      typeof key !== "string" ||
+      !allowed.has(key) ||
+      !Object.prototype.propertyIsEnumerable.call(value, key))
+  ) {
+    throw malformed(`${field} has unexpected or missing fields`, field);
+  }
+}
 
 export function object(input: unknown, field = "body"): Record<string, unknown> {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
@@ -100,4 +120,42 @@ export function voteDirection(input: Record<string, unknown>): VoteDirection {
     throw malformed("direction must be up, down, or none", "direction");
   }
   return value;
+}
+
+export function publicationRequest(input: unknown, routeReportId: string): {
+  reportId: string;
+  artifact: ReleasedReportArtifact;
+  artifactSha256: string;
+  publicationTransactionHash?: string;
+} {
+  const value = object(input);
+  const artifactValue = value.artifact;
+  if (!isReleasedReportArtifactStructure(artifactValue)) {
+    throw malformed("artifact must be an exact canary-released-report-v1 value", "artifact");
+  }
+  if (artifactValue.reportId !== routeReportId) {
+    throw malformed("artifact.reportId must match the route reportId", "artifact.reportId");
+  }
+
+  const expectedFields = artifactValue.confirmationKind === "chain"
+    ? ["artifact", "artifactSha256", "publicationTransactionHash"] as const
+    : ["artifact", "artifactSha256"] as const;
+  exactKeys(value, expectedFields, "body");
+  const artifactSha256 = string(value, "artifactSha256", {
+    max: 66,
+    pattern: /^0x[0-9a-f]{64}$/,
+  });
+  if (artifactValue.confirmationKind === "demo") {
+    return { reportId: routeReportId, artifact: artifactValue, artifactSha256 };
+  }
+  const publicationTransactionHash = string(value, "publicationTransactionHash", {
+    max: 66,
+    pattern: /^0x[1-9a-f][0-9a-f]*$/,
+  });
+  return {
+    reportId: routeReportId,
+    artifact: artifactValue,
+    artifactSha256,
+    publicationTransactionHash,
+  };
 }

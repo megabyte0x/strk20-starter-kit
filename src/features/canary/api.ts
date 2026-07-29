@@ -1,4 +1,5 @@
 import { addrSTRK } from "@/utils/constants";
+import type { PublicationPostPayload } from "./flow";
 import type {
   Challenge,
   CiphertextEnvelope,
@@ -60,6 +61,7 @@ interface RawPost {
   downvotes: number;
   supportScore: number;
   hotScore: number;
+  publicationStatus: "pending" | "anchored" | "failed" | "demo";
 }
 
 function messageFromEnvelope(value: unknown, fallback: string): { message: string; code?: string } {
@@ -173,6 +175,7 @@ function post(raw: RawPost): PublicPost {
     supportScore: raw.supportScore,
     hotRank: raw.hotScore,
     token: { address: addrSTRK, symbol: "STRK", decimals: 18 },
+    publicationStatus: raw.publicationStatus,
   };
 }
 
@@ -192,7 +195,7 @@ export const canaryApi = {
     });
     return { report: storedReport(response) };
   },
-  publishReport: async (reportId: string, payload: Record<string, unknown>) =>
+  publishReport: async (reportId: string, payload: PublicationPostPayload) =>
     post(await request<RawPost>(`/api/reports/${encodeURIComponent(reportId)}/publish`, {
       method: "POST",
       body: JSON.stringify(payload),

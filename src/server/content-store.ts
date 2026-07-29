@@ -29,11 +29,6 @@ export class LocalContentAddressedStore implements ContentStore {
     );
   }
 
-  async putPublicPackage(value: unknown): Promise<{ cid: string }> {
-    const bytes = canonicalBytes(value);
-    return this.putBytes("public", sha256HexBytes(bytes), bytes);
-  }
-
   async putPublicArtifact(
     artifact: ReleasedReportArtifact | SignedSignalBatchArtifact,
   ): Promise<{ cid: string }> {

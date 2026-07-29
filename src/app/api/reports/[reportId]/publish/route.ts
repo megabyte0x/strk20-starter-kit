@@ -1,6 +1,6 @@
 import { apiResponse, readJson } from "@/server/http";
 import { getCanaryService } from "@/server/container";
-import { object, publicPackage, signature } from "@/server/validation";
+import { publicationRequest } from "@/server/validation";
 
 export const runtime = "nodejs";
 
@@ -10,12 +10,8 @@ export async function POST(
 ) {
   return apiResponse(async () => {
     const { reportId } = await context.params;
-    const body = object(await readJson(request));
-    const input = {
-      reportId,
-      publicPackage: publicPackage(body.publicPackage),
-      signature: signature(body.signature),
-    };
-    return getCanaryService().publishReport(input);
+    return getCanaryService().publishReport(
+      publicationRequest(await readJson(request), reportId),
+    );
   }, 201);
 }

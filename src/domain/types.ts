@@ -232,4 +232,5 @@ export interface PublicPostDto {
   supportScore: number;
   hotScore: number;
   tipsOpen: boolean;
+  publicationStatus: "pending" | "anchored" | "failed" | "demo";
 }

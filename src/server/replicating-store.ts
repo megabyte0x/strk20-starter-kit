@@ -175,10 +175,6 @@ export class ReplicatingContentStore implements ContentStore {
     return this.local.putEncryptedEnvelope(envelope);
   }
 
-  putPublicPackage(value: unknown): Promise<{ cid: string }> {
-    return this.local.putPublicPackage(value);
-  }
-
   async putPublicArtifact(artifact: PublicArtifact): Promise<{ cid: string }> {
     assertPublicArtifact(artifact);
     const expectedBytes = canonicalBytes(artifact);

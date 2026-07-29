@@ -181,7 +181,7 @@ test("successful replication records the deterministic raw CIDv1", async () => {
   });
 });
 
-test("encrypted envelopes and compatibility public packages stay local only", async () => {
+test("encrypted envelopes stay local only", async () => {
   const directory = await makeDirectory();
   let remoteCalls = 0;
   const store = new ReplicatingContentStore(
@@ -193,7 +193,6 @@ test("encrypted envelopes and compatibility public packages stay local only", as
   );
 
   await store.putEncryptedEnvelope(ENVELOPE);
-  await store.putPublicPackage({ title: "legacy bare package" });
 
   assert.equal(remoteCalls, 0);
   await assert.rejects(access(path.join(directory, "replication.json")), { code: "ENOENT" });
