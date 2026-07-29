@@ -12,6 +12,7 @@ import {
   publicationRetryIndexStorageKey,
   publicationRetryStorageKey,
   recordPublicationSubmission,
+  retainPublicationRetry,
   resumeSubmittedPublicationRecoveries,
   restorePublicationRetry,
   type PublicationRecoveryBinding,
@@ -30,6 +31,15 @@ class MemoryStorage {
 
   removeItem(key: string) {
     this.values.delete(key);
+  }
+}
+
+class FailingStorage extends MemoryStorage {
+  failWrites = false;
+
+  override setItem(key: string, value: string) {
+    if (this.failWrites) throw new Error("Browser storage unavailable.");
+    super.setItem(key, value);
   }
 }
 
@@ -101,6 +111,58 @@ test("reload after wallet submission restores the exact transaction and skips a 
 
   assert.equal(result.ok, true);
   assert.equal(walletCalls, 0);
+});
+
+test("a submitted hash survives repeated storage failure in memory and prevents a second wallet call", async () => {
+  const storage = new FailingStorage();
+  const retry = await retryFixture();
+  await persistPublicationRetry(binding, retry, storage);
+  storage.failWrites = true;
+
+  let walletCalls = 0;
+  const anchor = async (candidate: typeof retry) => {
+    walletCalls += 1;
+    const transactionHash = "0x0abc";
+    try {
+      await recordPublicationSubmission(binding, candidate, transactionHash, storage);
+    } catch (cause) {
+      throw Object.assign(new Error("Publication submitted but recovery storage failed.", { cause }), {
+        code: "confirmation_delayed",
+        transactionHash,
+      });
+    }
+    return transactionHash;
+  };
+
+  const first = await executePublicationRetry(retry, {
+    anchor,
+    publish: async () => {
+      throw new Error("must not publish before the submitted hash is retained");
+    },
+  });
+  assert.equal(first.ok, false);
+  assert.equal(first.retry.pendingTransactionHash, "0x0abc");
+
+  let inMemoryRetry = retry;
+  await assert.rejects(
+    retainPublicationRetry(binding, first.retry, storage, (retained) => {
+      inMemoryRetry = retained;
+    }),
+    /storage unavailable/i,
+  );
+  assert.equal(inMemoryRetry.pendingTransactionHash, "0x0abc");
+
+  let publishedTransactionHash: string | undefined;
+  const second = await executePublicationRetry(inMemoryRetry, {
+    anchor,
+    publish: async (payload) => {
+      publishedTransactionHash = payload.publicationTransactionHash;
+      return { publicationStatus: "pending" as const };
+    },
+  });
+  assert.equal(second.ok, true);
+  assert.equal(publishedTransactionHash, "0x0abc");
+  assert.equal(walletCalls, 1);
 });
 
 test("fresh-session resume discovers a submitted retry and posts exact payload without wallet or receipt state", async () => {

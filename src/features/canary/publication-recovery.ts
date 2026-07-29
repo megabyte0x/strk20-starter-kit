@@ -198,6 +198,20 @@ export async function persistPublicationRetry(
   }
 }
 
+export async function retainPublicationRetry(
+  binding: PublicationRecoveryBinding,
+  retry: PublicationRetry,
+  storage: PublicationRecoveryStorage,
+  retainInMemory: (retry: PublicationRetry) => void,
+) {
+  const validated = await validateRetry(retry);
+  if (!matchesBinding(validated, binding)) {
+    throw new Error("Publication recovery does not match the current report.");
+  }
+  retainInMemory(validated);
+  await persistPublicationRetry(binding, validated, storage);
+}
+
 export async function recordPublicationSubmission(
   binding: PublicationRecoveryBinding,
   retry: PublicationRetry,

@@ -74,6 +74,7 @@ import {
   clearPublicationRetry,
   persistPublicationRetry,
   recordPublicationSubmission,
+  retainPublicationRetry,
   resumeSubmittedPublicationRecoveries,
   restorePublicationRetry,
   type PublicationRecoveryBinding,
@@ -750,8 +751,12 @@ export default function CanaryApp() {
         },
       });
       if (!result.ok) {
-        await persistPublicationRetry(recoveryBinding, result.retry, window.localStorage);
-        setPublicationRetry(result.retry);
+        await retainPublicationRetry(
+          recoveryBinding,
+          result.retry,
+          window.localStorage,
+          setPublicationRetry,
+        );
         throw result.error;
       }
       const post = result.value;
@@ -759,8 +764,12 @@ export default function CanaryApp() {
         clearPublicationRetry(storedReport.id, window.localStorage);
         setPublicationRetry(null);
       } else {
-        await persistPublicationRetry(recoveryBinding, result.retry, window.localStorage);
-        setPublicationRetry(result.retry);
+        await retainPublicationRetry(
+          recoveryBinding,
+          result.retry,
+          window.localStorage,
+          setPublicationRetry,
+        );
       }
       if (post.publicationStatus === "pending") {
         setFlow((current) => transition(current, {
