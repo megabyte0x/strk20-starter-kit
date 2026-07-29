@@ -1,0 +1,899 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { ec, hash, num, typedData as typedDataUtils, type TypedData } from "starknet";
+import {
+  buildReleasedReportArtifact,
+  buildSignalBatch,
+  signalBatchAttestationMessage,
+} from "./availability";
+import {
+  canonicalBytes,
+  sha256Hex,
+  sha256HexBytes,
+  starkMessageHash,
+  walletVoteTypedData,
+} from "./canonical";
+import { cidV1FromSha256Hex, feltPairFromSha256Hex } from "./cid";
+import { rebuildVerifiedFeed } from "./rebuild";
+import { CanaryService } from "../server/canary-service";
+import { FileRepository } from "../server/file-repository";
+import type { RebuildRpcSource } from "../../scripts/rebuild-feed";
+import type {
+  PublicReportPackage,
+  PublicVoteRecord,
+  ReleasedReportArtifact,
+  SignalBatch,
+  SignedSignalBatchArtifact,
+  StarkSignature,
+  Organization,
+} from "./types";
+
+const HELPER_ADDRESS = "0x444";
+const AUTHOR_SECRET = "0x123456789";
+const OPERATOR_SECRET = "0x987654321";
+const AUTHOR_PUBLIC_KEY = ec.starkCurve.getStarkKey(AUTHOR_SECRET);
+const OPERATOR_PUBLIC_KEY = ec.starkCurve.getStarkKey(OPERATOR_SECRET);
+
+const publicPackage: PublicReportPackage = {
+  title: "Released finding",
+  summary: "A concise public summary",
+  body: "The complete public report body.",
+  evidence: [{ label: "Public record", url: "https://example.com/evidence" }],
+};
+
+function signature(messageHash: string, secret: string): StarkSignature {
+  const signed = ec.starkCurve.sign(messageHash, secret);
+  return { r: num.toHex(signed.r), s: num.toHex(signed.s) };
+}
+
+function releasedArtifact(
+  overrides: Partial<Omit<ReleasedReportArtifact, "version" | "releaseSignature">> = {},
+): ReleasedReportArtifact {
+  const values = {
+    postId: "post-1",
+    reportId: "report-1",
+    organizationId: "org-1",
+    reportHash: "0xabc123",
+    authorPublicKey: AUTHOR_PUBLIC_KEY,
+    publishedAt: "2026-07-28T13:00:00.000Z",
+    confirmationKind: "chain" as const,
+    publicPackage,
+    ...overrides,
+  };
+  const releaseHash = starkMessageHash({
+    action: "canary-public-release",
+    version: 1,
+    reportId: values.reportId,
+    reportHash: values.reportHash,
+    publicPackageHash: sha256Hex(values.publicPackage),
+  });
+  return buildReleasedReportArtifact({
+    ...values,
+    releaseSignature: signature(releaseHash, AUTHOR_SECRET),
+  });
+}
+
+function reportEvent(artifact: ReleasedReportArtifact) {
+  const digest = sha256Hex(artifact);
+  const [artifactSha256High, artifactSha256Low] = feltPairFromSha256Hex(digest);
+  return {
+    emitter: "0x0444",
+    reportIdHash: num.toHex(hash.starknetKeccak(artifact.reportId)),
+    artifactSha256High,
+    artifactSha256Low,
+    authorPublicKeyHash: num.toHex(hash.starknetKeccak(artifact.authorPublicKey)),
+  };
+}
+
+function rebuildInput(
+  artifact: ReleasedReportArtifact,
+  bytes: Uint8Array = canonicalBytes(artifact),
+) {
+  return {
+    helperAddress: HELPER_ADDRESS,
+    operatorAttestationPublicKey: "0x123",
+    reportEvents: [reportEvent(artifact)],
+    batchEvents: [],
+    sort: "hot" as const,
+    fetchArtifactBytes: async (requestedCid: string) => {
+      assert.equal(requestedCid, cidV1FromSha256Hex(sha256HexBytes(bytes)));
+      return bytes;
+    },
+    verifyWalletVote: async () => {
+      throw new Error("an empty batch chain must not verify votes");
+    },
+  };
+}
+
+function vote(overrides: Partial<PublicVoteRecord> = {}): PublicVoteRecord {
+  return {
+    postId: "post-1",
+    direction: "up",
+    intentId: "intent-1",
+    walletAddress: "0x1",
+    signature: ["0x11", "0x12"],
+    chainId: "SN_SEPOLIA",
+    updatedAt: "2026-07-28T13:01:00.000Z",
+    ...overrides,
+  };
+}
+
+function signedBatch(
+  sequence: number,
+  previous: SignedSignalBatchArtifact | null,
+  overrides: Partial<Pick<SignalBatch, "votes" | "tipAggregates" | "generatedAt">> = {},
+): SignedSignalBatchArtifact {
+  const batch = buildSignalBatch({
+    sequence,
+    previousSignedArtifact: previous,
+    generatedAt: `2026-07-28T13:0${sequence + 1}:00.000Z`,
+    votes: [vote()],
+    tipAggregates: [],
+    ...overrides,
+  });
+  return {
+    version: "canary-signed-signal-batch-v1",
+    batch,
+    attestation: signature(signalBatchAttestationMessage(batch), OPERATOR_SECRET),
+  };
+}
+
+function batchEvent(artifact: SignedSignalBatchArtifact) {
+  const [artifactSha256High, artifactSha256Low] = feltPairFromSha256Hex(sha256Hex(artifact))
+    .map((value) => num.toHex(BigInt(value))) as [string, string];
+  const previous = artifact.batch.previousBatchSha256 ?? `0x${"0".repeat(64)}`;
+  const [previousBatchSha256High, previousBatchSha256Low] = feltPairFromSha256Hex(previous)
+    .map((value) => num.toHex(BigInt(value))) as [string, string];
+  return {
+    emitter: HELPER_ADDRESS,
+    sequence: num.toHex(artifact.batch.sequence),
+    artifactSha256High,
+    artifactSha256Low,
+    previousBatchSha256High,
+    previousBatchSha256Low,
+  };
+}
+
+function artifactStore(...artifacts: unknown[]): Map<string, Uint8Array> {
+  return new Map(artifacts.map((artifact) => [
+    cidV1FromSha256Hex(sha256Hex(artifact)),
+    canonicalBytes(artifact),
+  ]));
+}
+
+test("rebuilds one event-verified report with empty finalized signals", async () => {
+  const artifact = releasedArtifact();
+  const posts = await rebuildVerifiedFeed(rebuildInput(artifact));
+
+  assert.deepEqual(posts, [
+    {
+      id: "post-1",
+      reportId: "report-1",
+      organizationId: "org-1",
+      publicPackage,
+      publishedAt: "2026-07-28T13:00:00.000Z",
+      confirmationKind: "chain",
+      upvotes: 0,
+      downvotes: 0,
+      netVotes: 0,
+      supportScore: 0,
+      hotScore: 14471.4577111,
+      tipsOpen: true,
+      publicationStatus: "anchored",
+    },
+  ]);
+});
+
+test("rejects duplicate normalized report publication keys before fetching", async () => {
+  const artifact = releasedArtifact();
+  const collidingPublication = releasedArtifact({
+    postId: "post-2",
+    reportId: "different-raw-report-id",
+    reportHash: "0xdef456",
+  });
+  const event = reportEvent(artifact);
+  let fetches = 0;
+
+  await assert.rejects(
+    rebuildVerifiedFeed({
+      ...rebuildInput(artifact),
+      reportEvents: [
+        event,
+        {
+          ...reportEvent(collidingPublication),
+          emitter: 0x444n,
+          reportIdHash: event.reportIdHash,
+        },
+      ],
+      fetchArtifactBytes: async () => {
+        fetches += 1;
+        return canonicalBytes(artifact);
+      },
+    }),
+    (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "DUPLICATE_REPORT_PUBLICATION");
+      assert.match((error as Error).message, /DUPLICATE_REPORT_PUBLICATION/);
+      return true;
+    },
+  );
+  assert.equal(fetches, 0);
+});
+
+test("rejects a report event emitted by another helper", async () => {
+  const artifact = releasedArtifact();
+  await assert.rejects(
+    rebuildVerifiedFeed({
+      ...rebuildInput(artifact),
+      reportEvents: [{ ...reportEvent(artifact), emitter: "0x445" }],
+    }),
+    /REPORT_EVENT_HELPER_MISMATCH/,
+  );
+});
+
+test("rejects report bytes whose event digest does not match", async () => {
+  const artifact = releasedArtifact();
+  await assert.rejects(
+    rebuildVerifiedFeed({
+      ...rebuildInput(artifact),
+      fetchArtifactBytes: async () => canonicalBytes({ ...artifact, postId: "swapped" }),
+    }),
+    /REPORT_ARTIFACT_DIGEST_MISMATCH/,
+  );
+});
+
+test("rejects noncanonical report artifact bytes", async () => {
+  const artifact = releasedArtifact();
+  const bytes = new TextEncoder().encode(`${JSON.stringify(artifact)}\n`);
+  const [artifactSha256High, artifactSha256Low] = feltPairFromSha256Hex(
+    sha256HexBytes(bytes),
+  );
+  await assert.rejects(
+    rebuildVerifiedFeed({
+      ...rebuildInput(artifact, bytes),
+      reportEvents: [{
+        ...reportEvent(artifact),
+        artifactSha256High,
+        artifactSha256Low,
+      }],
+    }),
+    /NONCANONICAL_REPORT_ARTIFACT/,
+  );
+});
+
+test("rejects substituted report ID and author key bindings", async () => {
+  const artifact = releasedArtifact();
+  await assert.rejects(
+    rebuildVerifiedFeed({
+      ...rebuildInput(artifact),
+      reportEvents: [{ ...reportEvent(artifact), reportIdHash: "0x999" }],
+    }),
+    /REPORT_ID_HASH_MISMATCH/,
+  );
+  await assert.rejects(
+    rebuildVerifiedFeed({
+      ...rebuildInput(artifact),
+      reportEvents: [{ ...reportEvent(artifact), authorPublicKeyHash: "0x999" }],
+    }),
+    /AUTHOR_PUBLIC_KEY_HASH_MISMATCH/,
+  );
+});
+
+test("rejects demo reports and invalid author release signatures", async () => {
+  const artifact = releasedArtifact();
+  const demo = { ...artifact, confirmationKind: "demo" as const };
+  await assert.rejects(rebuildVerifiedFeed(rebuildInput(demo)), /REPORT_NOT_CHAIN_CONFIRMED/);
+
+  const invalid = {
+    ...artifact,
+    releaseSignature: { ...artifact.releaseSignature, r: "0x1" },
+  };
+  await assert.rejects(
+    rebuildVerifiedFeed(rebuildInput(invalid)),
+    /INVALID_AUTHOR_RELEASE_SIGNATURE/,
+  );
+});
+
+test("rejects duplicate post IDs across distinct report publications", async () => {
+  const first = releasedArtifact();
+  const secondBase = { ...first, reportId: "report-2", reportHash: "0xdef456" };
+  const releaseHash = starkMessageHash({
+    action: "canary-public-release",
+    version: 1,
+    reportId: secondBase.reportId,
+    reportHash: secondBase.reportHash,
+    publicPackageHash: sha256Hex(secondBase.publicPackage),
+  });
+  const second = {
+    ...secondBase,
+    releaseSignature: signature(releaseHash, AUTHOR_SECRET),
+  };
+  const artifacts = new Map([
+    [cidV1FromSha256Hex(sha256Hex(first)), canonicalBytes(first)],
+    [cidV1FromSha256Hex(sha256Hex(second)), canonicalBytes(second)],
+  ]);
+
+  await assert.rejects(
+    rebuildVerifiedFeed({
+      ...rebuildInput(first),
+      reportEvents: [reportEvent(first), reportEvent(second)],
+      fetchArtifactBytes: async (cid) => artifacts.get(cid) ?? new Uint8Array(),
+    }),
+    /DUPLICATE_POST_ID/,
+  );
+});
+
+test("uses only the latest verified snapshot and verifies every historical vote", async () => {
+  const firstReport = releasedArtifact();
+  const newerReport = releasedArtifact({
+    postId: "post-2",
+    reportId: "report-2",
+    reportHash: "0xdef456",
+    publishedAt: "2026-07-28T13:05:00.000Z",
+  });
+  const firstBatch = signedBatch(0, null);
+  const latestBatch = signedBatch(1, firstBatch, {
+    votes: [
+      vote({ intentId: "latest-up", walletAddress: "0x01" }),
+      vote({
+        direction: "down",
+        intentId: "latest-down",
+        walletAddress: "0x2",
+        signature: ["0x21", "0x22"],
+      }),
+    ],
+    tipAggregates: [
+      { postId: "post-1", tipBoost: 2.5, walletTipPoints: [1, 2], tipsOpen: false },
+    ],
+  });
+  const artifacts = artifactStore(firstReport, newerReport, firstBatch, latestBatch);
+  const verifiedIntentIds: string[] = [];
+
+  const posts = await rebuildVerifiedFeed({
+    helperAddress: HELPER_ADDRESS,
+    operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+    reportEvents: [reportEvent(newerReport), reportEvent(firstReport)],
+    batchEvents: [batchEvent(latestBatch), batchEvent(firstBatch)],
+    sort: "new",
+    fetchArtifactBytes: async (cid) => artifacts.get(cid) ?? new Uint8Array(),
+    verifyWalletVote: async (candidate, typedData) => {
+      assert.deepEqual(typedData, walletVoteTypedData({
+        postId: candidate.postId,
+        direction: candidate.direction,
+        intentId: candidate.intentId,
+        chainId: candidate.chainId,
+      }));
+      verifiedIntentIds.push(candidate.intentId);
+      return true;
+    },
+  });
+
+  assert.deepEqual(verifiedIntentIds.sort(), ["intent-1", "latest-down", "latest-up"]);
+  assert.deepEqual(posts.map((post) => ({
+    id: post.id,
+    upvotes: post.upvotes,
+    downvotes: post.downvotes,
+    netVotes: post.netVotes,
+    supportScore: post.supportScore,
+    tipsOpen: post.tipsOpen,
+  })), [
+    { id: "post-2", upvotes: 0, downvotes: 0, netVotes: 0, supportScore: 0, tipsOpen: true },
+    { id: "post-1", upvotes: 1, downvotes: 1, netVotes: 0, supportScore: 2.5, tipsOpen: false },
+  ]);
+});
+
+test("deep-equals CanaryService at the accepted anchor and finalized batch boundary", async () => {
+  const firstReport = releasedArtifact();
+  const newerReport = releasedArtifact({
+    postId: "post-2",
+    reportId: "report-2",
+    reportHash: "0xdef456",
+    publishedAt: "2026-07-28T13:05:00.000Z",
+  });
+  const finalized = signedBatch(0, null, {
+    votes: [vote()],
+    tipAggregates: [
+      { postId: "post-1", tipBoost: 1.25, walletTipPoints: [1], tipsOpen: false },
+    ],
+  });
+  const store = artifactStore(firstReport, newerReport, finalized);
+  const directory = await mkdtemp(path.join(os.tmpdir(), "canary-rebuild-"));
+  try {
+    const organization: Organization = {
+      id: "org-1",
+      name: "Not part of the rebuild DTO",
+      slug: "not-used",
+      encryptionPublicKey: "0x123",
+      rewardTokenAddress: "0x555",
+      rewardTokenSymbol: "TST",
+      minimumTip: "100",
+      active: true,
+      createdAt: "2026-07-28T00:00:00.000Z",
+    };
+    const repository = new FileRepository(path.join(directory, "state.json"), organization);
+    await repository.transaction((state) => {
+      state.posts.push(...[firstReport, newerReport].map((artifact) => ({
+        id: artifact.postId,
+        reportId: artifact.reportId,
+        organizationId: artifact.organizationId,
+        publicPackage: artifact.publicPackage,
+        publicPackageCid: "unused",
+        publishedAt: artifact.publishedAt,
+        confirmationKind: artifact.confirmationKind,
+        payoutState: "open" as const,
+        releaseArtifact: artifact,
+        releaseArtifactCid: cidV1FromSha256Hex(sha256Hex(artifact)),
+        releaseArtifactSha256: sha256Hex(artifact),
+        anchorTransactionHash: "0x1",
+        publicationStatus: "anchored" as const,
+      })));
+      state.votes.push({
+        postId: "post-2",
+        walletId: "newer-repository-vote",
+        direction: "up",
+        intentHash: "ignored",
+        verificationKind: "chain",
+        updatedAt: "2026-07-28T13:06:00.000Z",
+      });
+    });
+    const service = new CanaryService({
+      repository,
+      contentStore: {
+        async putEncryptedEnvelope() { return { cid: "unused" }; },
+        async putPublicArtifact() { return { cid: "unused" }; },
+      },
+      commitmentVerifier: {
+        async verify() { return { kind: "chain", status: "confirmed" }; },
+      },
+      reconciler: {
+        async reconcile() {
+          return { kind: "chain", transactionStatus: "confirmed", reconciled: true };
+        },
+      },
+      walletVoteVerifier: {
+        async verify() { return { kind: "chain", valid: true }; },
+      },
+      serverSecret: "test-secret-with-at-least-thirty-two-characters",
+      chainId: "SN_SEPOLIA",
+      commitmentConfig: {
+        chainId: "SN_SEPOLIA",
+        helperAddress: HELPER_ADDRESS,
+        tokenAddress: "0x555",
+        amount: "0x1",
+      },
+      availabilityConfig: { mode: "real", publicationHelperAddress: HELPER_ADDRESS },
+      publicationAnchorVerifier: {
+        async verifyReportPublished() { return { status: "accepted" }; },
+      },
+      finalizedSignalReader: { async latest() { return finalized; } },
+    });
+    for (const sort of ["hot", "new"] as const) {
+      const rebuilt = await rebuildVerifiedFeed({
+        helperAddress: HELPER_ADDRESS,
+        operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+        reportEvents: [reportEvent(newerReport), reportEvent(firstReport)],
+        batchEvents: [batchEvent(finalized)],
+        sort,
+        fetchArtifactBytes: async (cid) => store.get(cid) ?? new Uint8Array(),
+        verifyWalletVote: async () => true,
+      });
+      assert.deepEqual(rebuilt, await service.listFeed(sort));
+    }
+  } finally {
+    await rm(directory, { recursive: true });
+  }
+});
+
+test("rejects noncanonical batch bytes and raw digest mismatches", async () => {
+  const report = releasedArtifact();
+  const batch = signedBatch(0, null);
+  const noncanonical = new TextEncoder().encode(`${JSON.stringify(batch)}\n`);
+  const [artifactSha256High, artifactSha256Low] = feltPairFromSha256Hex(
+    sha256HexBytes(noncanonical),
+  ).map((value) => num.toHex(BigInt(value))) as [string, string];
+  const reports = artifactStore(report);
+
+  await assert.rejects(rebuildVerifiedFeed({
+    ...rebuildInput(report),
+    operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+    batchEvents: [{ ...batchEvent(batch), artifactSha256High, artifactSha256Low }],
+    fetchArtifactBytes: async (cid) =>
+      cid === cidV1FromSha256Hex(sha256HexBytes(noncanonical))
+        ? noncanonical
+        : reports.get(cid) ?? new Uint8Array(),
+  }), /NONCANONICAL_BATCH_ARTIFACT/);
+
+  const all = artifactStore(report, batch);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...rebuildInput(report),
+    operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+    batchEvents: [batchEvent(batch)],
+    fetchArtifactBytes: async (cid) => {
+      const bytes = all.get(cid) ?? new Uint8Array();
+      return cid === cidV1FromSha256Hex(sha256Hex(batch))
+        ? canonicalBytes({ ...batch, version: "substituted" })
+        : bytes;
+    },
+  }), /BATCH_ARTIFACT_DIGEST_MISMATCH/);
+});
+
+test("rejects batch sequence gaps and duplicate rewrites", async () => {
+  const report = releasedArtifact();
+  const genesis = signedBatch(0, null);
+  const second = signedBatch(1, genesis);
+  const store = artifactStore(report, genesis, second);
+  const base = {
+    ...rebuildInput(report),
+    operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+    fetchArtifactBytes: async (cid: string) => store.get(cid) ?? new Uint8Array(),
+  };
+
+  await assert.rejects(rebuildVerifiedFeed({
+    ...base,
+    batchEvents: [{ ...batchEvent(second), sequence: "0x2" }],
+  }), /BATCH_SEQUENCE_GAP/);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...base,
+    batchEvents: [batchEvent(genesis), { ...batchEvent(second), sequence: "0x0" }],
+  }), /DUPLICATE_BATCH_SEQUENCE/);
+});
+
+test("rejects noncanonical batch-event numeric encodings", async () => {
+  const report = releasedArtifact();
+  const batch = signedBatch(0, null);
+  const store = artifactStore(report, batch);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...rebuildInput(report),
+    operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+    batchEvents: [{ ...batchEvent(batch), sequence: "0x00" }],
+    fetchArtifactBytes: async (cid) => store.get(cid) ?? new Uint8Array(),
+    verifyWalletVote: async () => true,
+  }), /NONCANONICAL_BATCH_NUMERIC_INPUT/);
+});
+
+test("rejects artifact and event previous-digest mismatches", async () => {
+  const report = releasedArtifact();
+  const genesis = signedBatch(0, null);
+  const badBatchBody = {
+    ...buildSignalBatch({
+      sequence: 1,
+      previousSignedArtifact: genesis,
+      generatedAt: "2026-07-28T13:02:00.000Z",
+      votes: [vote()],
+      tipAggregates: [],
+    }),
+    previousBatchSha256: `0x${"1".repeat(64)}`,
+  };
+  const badPointer: SignedSignalBatchArtifact = {
+    version: "canary-signed-signal-batch-v1",
+    batch: badBatchBody,
+    attestation: signature(signalBatchAttestationMessage(badBatchBody), OPERATOR_SECRET),
+  };
+  let store = artifactStore(report, genesis, badPointer);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...rebuildInput(report),
+    operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+    batchEvents: [batchEvent(genesis), batchEvent(badPointer)],
+    fetchArtifactBytes: async (cid) => store.get(cid) ?? new Uint8Array(),
+  }), /BATCH_ARTIFACT_PREVIOUS_MISMATCH/);
+
+  const validSecond = signedBatch(1, genesis);
+  store = artifactStore(report, genesis, validSecond);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...rebuildInput(report),
+    operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+    batchEvents: [
+      batchEvent(genesis),
+      { ...batchEvent(validSecond), previousBatchSha256Low: "0x123" },
+    ],
+    fetchArtifactBytes: async (cid) => store.get(cid) ?? new Uint8Array(),
+  }), /BATCH_EVENT_PREVIOUS_MISMATCH/);
+});
+
+test("rejects invalid operator attestations and wallet vote signatures", async () => {
+  const report = releasedArtifact();
+  const valid = signedBatch(0, null);
+  const invalidAttestation = {
+    ...valid,
+    attestation: { ...valid.attestation, r: "0x1" },
+  };
+  let store = artifactStore(report, invalidAttestation);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...rebuildInput(report),
+    operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+    batchEvents: [batchEvent(invalidAttestation)],
+    fetchArtifactBytes: async (cid) => store.get(cid) ?? new Uint8Array(),
+  }), /INVALID_SIGNED_BATCH_CHAIN/);
+
+  store = artifactStore(report, valid);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...rebuildInput(report),
+    operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+    batchEvents: [batchEvent(valid)],
+    fetchArtifactBytes: async (cid) => store.get(cid) ?? new Uint8Array(),
+    verifyWalletVote: async () => false,
+  }), /INVALID_WALLET_VOTE_SIGNATURE/);
+});
+
+test("rejects unknown votes, duplicate normalized voters, and unknown tip rows", async () => {
+  const report = releasedArtifact();
+  const cases: Array<[string, SignedSignalBatchArtifact, RegExp]> = [
+    ["unknown vote", signedBatch(0, null, { votes: [vote({ postId: "missing" })] }), /UNKNOWN_VOTE_POST/],
+    [
+      "duplicate voter",
+      signedBatch(0, null, {
+        votes: [vote({ walletAddress: "0x1" }), vote({ intentId: "intent-2", walletAddress: "0x01" })],
+      }),
+      /DUPLICATE_VOTER_POST_STATE/,
+    ],
+    [
+      "unknown tip",
+      signedBatch(0, null, {
+        tipAggregates: [{ postId: "missing", tipBoost: 1, walletTipPoints: [1], tipsOpen: true }],
+      }),
+      /UNKNOWN_TIP_AGGREGATE_POST/,
+    ],
+    [
+      "duplicate tip",
+      signedBatch(0, null, {
+        tipAggregates: [
+          { postId: "post-1", tipBoost: 1, walletTipPoints: [1], tipsOpen: true },
+          { postId: "post-1", tipBoost: 2, walletTipPoints: [2], tipsOpen: false },
+        ],
+      }),
+      /DUPLICATE_TIP_AGGREGATE_POST/,
+    ],
+  ];
+  for (const [label, batch, expected] of cases) {
+    const store = artifactStore(report, batch);
+    await assert.rejects(rebuildVerifiedFeed({
+      ...rebuildInput(report),
+      operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+      batchEvents: [batchEvent(batch)],
+      fetchArtifactBytes: async (cid) => store.get(cid) ?? new Uint8Array(),
+      verifyWalletVote: async () => true,
+    }), expected, label);
+  }
+});
+
+test("rejects missing and mutated persisted vote chain IDs", async () => {
+  const report = releasedArtifact();
+  const missingChain = signedBatch(0, null, {
+    votes: [{ ...vote(), chainId: undefined } as unknown as PublicVoteRecord],
+  });
+  let store = artifactStore(report, missingChain);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...rebuildInput(report),
+    operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+    batchEvents: [batchEvent(missingChain)],
+    fetchArtifactBytes: async (cid) => store.get(cid) ?? new Uint8Array(),
+    verifyWalletVote: async () => true,
+  }), /INVALID_BATCH_ARTIFACT_SHAPE/);
+
+  const mutated = signedBatch(0, null, { votes: [vote({ chainId: "SN_MAIN" })] });
+  store = artifactStore(report, mutated);
+  await assert.rejects(rebuildVerifiedFeed({
+    ...rebuildInput(report),
+    operatorAttestationPublicKey: OPERATOR_PUBLIC_KEY,
+    batchEvents: [batchEvent(mutated)],
+    fetchArtifactBytes: async (cid) => store.get(cid) ?? new Uint8Array(),
+    verifyWalletVote: async (_candidate, typedData) => typedData.domain.chainId === "SN_SEPOLIA",
+  }), /INVALID_WALLET_VOTE_SIGNATURE/);
+});
+
+test("parses strict rebuild CLI arguments with documented defaults", async () => {
+  const { parseRebuildFeedArgs } = await import("../../scripts/rebuild-feed");
+  assert.deepEqual(parseRebuildFeedArgs([
+    "--rpc-url", "https://rpc.example",
+    "--helper-address", "0x0444",
+  ]), {
+    rpcUrl: "https://rpc.example/",
+    helperAddress: "0x444",
+    ipfsGateway: "https://ipfs.io/",
+    out: "feed.json",
+  });
+  for (const [label, argv] of [
+    ["missing rpc", ["--helper-address", "0x444"]],
+    ["missing helper", ["--rpc-url", "https://rpc.example"]],
+    ["unknown flag", ["--rpc-url", "https://rpc.example", "--helper-address", "0x444", "--wat"]],
+    ["bad protocol", ["--rpc-url", "file:///tmp/rpc", "--helper-address", "0x444"]],
+  ] as const) {
+    assert.throws(() => parseRebuildFeedArgs(argv), label);
+  }
+});
+
+test("paginates exact helper event streams and rejects malformed RPC pages", async () => {
+  const { collectRebuildChainData } = await import("../../scripts/rebuild-feed");
+  const report = releasedArtifact();
+  const batch = signedBatch(0, null);
+  const reportSelector = num.toHex(hash.getSelectorFromName("ReportPublished"));
+  const batchSelector = num.toHex(hash.getSelectorFromName("BatchAnchored"));
+  const reportValue = reportEvent(report);
+  const batchValue = batchEvent(batch);
+  const calls: Array<Record<string, unknown>> = [];
+  const source: RebuildRpcSource = {
+    async getEvents(filter) {
+      calls.push(filter as unknown as Record<string, unknown>);
+      const selector = (filter.keys as string[][])[0][0];
+      const token = filter.continuation_token;
+      if (selector === reportSelector && token === undefined) {
+        return { events: [], continuation_token: "report-page-2" };
+      }
+      if (selector === reportSelector) {
+        return {
+          events: [{
+            from_address: HELPER_ADDRESS,
+            keys: [reportSelector, reportValue.reportIdHash],
+            data: [
+              reportValue.artifactSha256High,
+              reportValue.artifactSha256Low,
+              reportValue.authorPublicKeyHash,
+            ],
+          }],
+        };
+      }
+      return {
+        events: [{
+          from_address: HELPER_ADDRESS,
+          keys: [batchSelector, num.toHex(batchValue.sequence)],
+          data: [
+            batchValue.artifactSha256High,
+            batchValue.artifactSha256Low,
+            batchValue.previousBatchSha256High,
+            batchValue.previousBatchSha256Low,
+          ],
+        }],
+      };
+    },
+    async callContract(call) {
+      assert.deepEqual(call, {
+        contractAddress: "0x444",
+        entrypoint: "get_operator_attestation_public_key",
+        calldata: [],
+      });
+      return [OPERATOR_PUBLIC_KEY];
+    },
+  };
+  const collected = await collectRebuildChainData(source, "0x444");
+  assert.equal(collected.operatorAttestationPublicKey, OPERATOR_PUBLIC_KEY);
+  assert.equal(collected.reportEvents.length, 1);
+  assert.equal(collected.batchEvents.length, 1);
+  assert.equal(calls.length, 3);
+  for (const call of calls) {
+    assert.deepEqual(call.from_block, { block_number: 0 });
+    assert.equal(call.to_block, "latest");
+    assert.equal(call.address, "0x444");
+    assert.equal(call.chunk_size, 100);
+  }
+
+  await assert.rejects(collectRebuildChainData({
+    async getEvents() { return { events: "not-an-array" }; },
+    async callContract() { return [OPERATOR_PUBLIC_KEY]; },
+  }, "0x444"), /MALFORMED_RPC_EVENT_PAGE/);
+  await assert.rejects(collectRebuildChainData({
+    async getEvents() { return { events: [], continuation_token: "cycle" }; },
+    async callContract() { return [OPERATOR_PUBLIC_KEY]; },
+  }, "0x444"), /RPC_CONTINUATION_TOKEN_CYCLE/);
+  await assert.rejects(collectRebuildChainData({
+    async getEvents(filter) {
+      return filter.keys[0][0] === reportSelector
+        ? { events: [] }
+        : {
+            events: [{
+              from_address: HELPER_ADDRESS,
+              keys: [batchSelector, "0x00"],
+              data: ["0x1", "0x2", "0x0", "0x0"],
+            }],
+          };
+    },
+    async callContract() { return [OPERATOR_PUBLIC_KEY]; },
+  }, "0x444"), /NONCANONICAL_RPC_EVENT_FELT/);
+});
+
+test("rejects failed or malformed IPFS gateway responses", async () => {
+  const { fetchArtifactFromGateway } = await import("../../scripts/rebuild-feed");
+  await assert.rejects(fetchArtifactFromGateway(
+    "https://ipfs.example/",
+    "bafk-test",
+    async () => new Response("unavailable", { status: 503 }),
+  ), /IPFS_FETCH_FAILED.*503/);
+  await assert.rejects(fetchArtifactFromGateway(
+    "https://ipfs.example/",
+    "bafk-test",
+    async () => ({ ok: true, status: 200 }) as Response,
+  ), /MALFORMED_IPFS_RESPONSE/);
+});
+
+test("writes only after exact RPC wallet verification succeeds", async () => {
+  const { runRebuildFeed } = await import("../../scripts/rebuild-feed");
+  const report = releasedArtifact();
+  const batch = signedBatch(0, null);
+  const reportSelector = num.toHex(hash.getSelectorFromName("ReportPublished"));
+  const batchSelector = num.toHex(hash.getSelectorFromName("BatchAnchored"));
+  const reportValue = reportEvent(report);
+  const batchValue = batchEvent(batch);
+  const store = artifactStore(report, batch);
+  const expectedTypedData = walletVoteTypedData({
+    postId: "post-1",
+    direction: "up",
+    intentId: "intent-1",
+    chainId: "SN_SEPOLIA",
+  });
+  const expectedMessageHash = typedDataUtils.getMessageHash(
+    expectedTypedData as unknown as TypedData,
+    "0x1",
+  );
+  let walletCalls = 0;
+  const source = (verdict: string[]): RebuildRpcSource => ({
+    async getEvents(filter) {
+      const selector = filter.keys[0][0];
+      return selector === reportSelector
+        ? {
+            events: [{
+              from_address: HELPER_ADDRESS,
+              keys: [reportSelector, reportValue.reportIdHash],
+              data: [
+                reportValue.artifactSha256High,
+                reportValue.artifactSha256Low,
+                reportValue.authorPublicKeyHash,
+              ],
+            }],
+          }
+        : {
+            events: [{
+              from_address: HELPER_ADDRESS,
+              keys: [batchSelector, num.toHex(batchValue.sequence)],
+              data: [
+                batchValue.artifactSha256High,
+                batchValue.artifactSha256Low,
+                batchValue.previousBatchSha256High,
+                batchValue.previousBatchSha256Low,
+              ],
+            }],
+          };
+    },
+    async callContract(call) {
+      if (call.entrypoint === "get_operator_attestation_public_key") {
+        return [OPERATOR_PUBLIC_KEY];
+      }
+      walletCalls += 1;
+      assert.deepEqual(call, {
+        contractAddress: "0x1",
+        entrypoint: "is_valid_signature",
+        calldata: [num.toHex(expectedMessageHash), "0x2", "0x11", "0x12"],
+      });
+      return verdict;
+    },
+  });
+  const options = {
+    rpcUrl: "https://rpc.example/",
+    helperAddress: HELPER_ADDRESS,
+    ipfsGateway: "https://ipfs.example/",
+    out: "feed.json",
+  };
+  const fetchImpl: typeof fetch = async (input) => {
+    const cid = new URL(String(input)).pathname.split("/").at(-1) ?? "";
+    const bytes = store.get(cid) ?? new Uint8Array();
+    return new Response(Uint8Array.from(bytes).buffer, { status: 200 });
+  };
+
+  const outputs: string[] = [];
+  assert.equal(await runRebuildFeed(options, {
+    source: source(["0x56414c4944"]),
+    fetchImpl,
+    writeOutput: async (_path, contents) => { outputs.push(contents); },
+  }), 1);
+  assert.equal(walletCalls, 1);
+  assert.equal(outputs.length, 1);
+  assert.equal((JSON.parse(outputs[0]) as { posts: unknown[] }).posts.length, 1);
+
+  const rejectedOutputs: string[] = [];
+  await assert.rejects(runRebuildFeed(options, {
+    source: source(["0x56414c4944", "0xdead"]),
+    fetchImpl,
+    writeOutput: async (_path, contents) => { rejectedOutputs.push(contents); },
+  }), /INVALID_WALLET_VOTE_SIGNATURE/);
+  assert.equal(rejectedOutputs.length, 0);
+});
