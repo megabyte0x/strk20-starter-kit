@@ -50,6 +50,7 @@ export interface FinalizedSignalBatchRecord {
 
 export interface BatchReceiptExpectation {
   helperAddress: FeltInput;
+  expectedTransactionHash: FeltInput;
   artifact: SignedSignalBatchArtifact;
   artifactSha256: string;
 }
@@ -237,6 +238,13 @@ export function matchAcceptedBatchAnchoredReceipt(
       receipt.transaction_hash as FeltInput,
       "transaction hash",
     );
+    const expectedTransactionHash = normalizeNonzeroFelt(
+      expected.expectedTransactionHash,
+      "expected transaction hash",
+    );
+    if (transactionHash !== expectedTransactionHash) {
+      throw invalidAcceptedReceipt();
+    }
     const artifactSha256 = sha256Hex(expected.artifact);
     if (expected.artifactSha256 !== artifactSha256) {
       throw invalidAcceptedReceipt();

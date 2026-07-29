@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { link, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ec, num } from "starknet";
 import { anchorBatchCalldata } from "@/contracts/canaryPublication";
@@ -38,7 +38,7 @@ const STAGE_FIELDS = [
 ] as const;
 const PROCESS_STAGE_QUEUES = new Map<string, Promise<void>>();
 
-type FeltInput = string | number | bigint;
+export type StarkFeltInput = string | number | bigint;
 
 export interface StagedSignalBatchRecord {
   version: typeof STAGE_VERSION;
@@ -72,7 +72,7 @@ function exactObject(value: unknown, fields: readonly string[]): value is Record
 }
 
 function normalizedFelt(
-  value: FeltInput,
+  value: StarkFeltInput,
   label: string,
   options: { nonzero?: boolean; maximum?: bigint } = {},
 ): string {
@@ -100,14 +100,26 @@ function normalizedFelt(
   return `0x${numeric.toString(16)}`;
 }
 
-function validPrivateKey(value: string): string {
-  const normalized = normalizedFelt(value, "operator attestation private key", {
-    nonzero: true,
-  });
+export function normalizeNonzeroStarkFieldElement(
+  value: StarkFeltInput,
+  label: string,
+): string {
+  return normalizedFelt(value, label, { nonzero: true });
+}
+
+export function normalizeStarkCurvePrivateKey(
+  value: StarkFeltInput,
+  label: string,
+): string {
+  const normalized = normalizedFelt(value, label, { nonzero: true });
   if (BigInt(normalized) >= BigInt(ec.starkCurve.CURVE.n)) {
-    throw new Error("Invalid operator attestation private key");
+    throw new Error(`Invalid ${label}`);
   }
   return normalized;
+}
+
+function validPrivateKey(value: string): string {
+  return normalizeStarkCurvePrivateKey(value, "operator attestation private key");
 }
 
 /** Derive the canonical Stark public key used by the helper view. */
@@ -123,7 +135,7 @@ export function deriveOperatorAttestationPublicKey(privateKey: string): string {
 /** Require the local signing key to be the exact key configured on-chain. */
 export function assertOperatorAttestationPublicKey(
   privateKey: string,
-  helperPublicKey: FeltInput,
+  helperPublicKey: StarkFeltInput,
 ): string {
   const derived = deriveOperatorAttestationPublicKey(privateKey);
   const configured = normalizedFelt(
@@ -159,7 +171,7 @@ export function signSignalBatch(
 }
 
 export function decideSignalBatchSequence(
-  helperNextSequence: FeltInput,
+  helperNextSequence: StarkFeltInput,
   stagedSequence: number,
 ): "submit" | "recover" {
   if (!Number.isSafeInteger(stagedSequence) || stagedSequence < 0) {
@@ -177,8 +189,8 @@ export function decideSignalBatchSequence(
 }
 
 export function buildSignalBatchAnchorCall(
-  helperAddress: FeltInput,
-  sequence: FeltInput,
+  helperAddress: StarkFeltInput,
+  sequence: StarkFeltInput,
   signedArtifactSha256: string,
 ): SignalBatchAnchorCall {
   return {
@@ -220,8 +232,8 @@ export class FileSignalBatchStageStore {
 
   constructor(
     dataDirectory: string,
-    helperAddress: FeltInput,
-    operatorAttestationPublicKey: FeltInput,
+    helperAddress: StarkFeltInput,
+    operatorAttestationPublicKey: StarkFeltInput,
   ) {
     this.stagePath = path.join(
       path.normalize(path.resolve(dataDirectory)),
@@ -355,6 +367,14 @@ export class FileSignalBatchStageStore {
         throw new Error("Malformed staged signal batch");
       }
       if (previousFinalizedArtifact !== undefined) {
+        if (
+          previousFinalizedArtifact !== null &&
+          candidate.artifactSha256 === sha256Hex(previousFinalizedArtifact) &&
+          canonicalJson(artifact) === canonicalJson(previousFinalizedArtifact)
+        ) {
+          await this.removeObservedStage(raw);
+          return null;
+        }
         this.validateArtifactLink(artifact, previousFinalizedArtifact);
       }
       return candidate;
@@ -367,6 +387,30 @@ export class FileSignalBatchStageStore {
       }
       throw new Error("Malformed staged signal batch", { cause: error });
     }
+  }
+
+  private async removeObservedStage(observedRaw: string): Promise<void> {
+    const quarantinePath = `${this.stagePath}.${process.pid}.${randomUUID()}.clearing`;
+    try {
+      await rename(this.stagePath, quarantinePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+
+    const movedRaw = await readFile(quarantinePath, "utf8");
+    if (movedRaw !== observedRaw) {
+      try {
+        await link(quarantinePath, this.stagePath);
+        await rm(quarantinePath);
+      } catch (error) {
+        throw new Error("Staged signal batch changed during exact cleanup", {
+          cause: error,
+        });
+      }
+      throw new Error("Staged signal batch changed during exact cleanup");
+    }
+    await rm(quarantinePath);
   }
 
   private validateArtifactLink(

@@ -181,6 +181,7 @@ test("matches exactly one accepted helper BatchAnchored event", () => {
   assert.deepEqual(
     matchAcceptedBatchAnchoredReceipt(acceptedReceipt(first), {
       helperAddress: "0xabc",
+      expectedTransactionHash: "0X00000000000000DD",
       artifact: first,
       artifactSha256: sha256Hex(first),
     }),
@@ -195,10 +196,12 @@ test("rejects wrong receipt status, event identity, digest fields, field counts,
   const first = artifact(0, null);
   const expected = {
     helperAddress: "0xabc",
+    expectedTransactionHash: "0xdd",
     artifact: first,
     artifactSha256: sha256Hex(first),
   };
   const mutateCases: Array<(receipt: any) => void> = [
+    (receipt) => { receipt.transaction_hash = "0xde"; },
     (receipt) => { receipt.execution_status = "REVERTED"; },
     (receipt) => { receipt.finality_status = "PRE_CONFIRMED"; },
     (receipt) => { receipt.events[0].from_address = "0xdef"; },
@@ -236,6 +239,7 @@ test("does not expose a staged artifact as finalized before an accepted matching
   await assert.rejects(
     finalizeAcceptedSignalBatch(store, {
       helperAddress: "0xabc",
+      expectedTransactionHash: "0xdd",
       artifact: first,
       artifactSha256: input.artifactSha256,
       artifactCid: input.artifactCid,
@@ -248,6 +252,7 @@ test("does not expose a staged artifact as finalized before an accepted matching
   assert.equal(
     await finalizeAcceptedSignalBatch(store, {
       helperAddress: "0xabc",
+      expectedTransactionHash: "0xdd",
       artifact: first,
       artifactSha256: input.artifactSha256,
       artifactCid: input.artifactCid,

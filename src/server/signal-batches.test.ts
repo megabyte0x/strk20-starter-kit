@@ -6,7 +6,7 @@ import { afterEach, test } from "node:test";
 import { ec } from "starknet";
 import { signalBatchAttestationMessage } from "@/domain/availability";
 import { canonicalJson, sha256Hex } from "@/domain/canonical";
-import { cidV1FromSha256Hex } from "@/domain/cid";
+import { cidV1FromSha256Hex, feltPairFromSha256Hex } from "@/domain/cid";
 import { verifyStarkSignature } from "@/domain/signatures";
 import type {
   DatabaseState,
@@ -14,6 +14,7 @@ import type {
   SignedSignalBatchArtifact,
   VoteRecord,
 } from "@/domain/types";
+import { FileFinalizedBatchStore } from "./finalized-batches";
 import {
   FileSignalBatchStageStore,
   assertOperatorAttestationPublicKey,
@@ -21,6 +22,8 @@ import {
   buildSignalBatchAnchorCall,
   decideSignalBatchSequence,
   deriveOperatorAttestationPublicKey,
+  normalizeNonzeroStarkFieldElement,
+  normalizeStarkCurvePrivateKey,
   signSignalBatch,
 } from "./signal-batches";
 
@@ -467,6 +470,107 @@ test("rejects an invalid operator attestation before the first stage write", asy
     /invalid staged signal batch attestation/i,
   );
   assert.equal(await store.load(null), null);
+});
+
+test("clears only an exact stage already finalized across the crash window", async () => {
+  const directory = await makeDirectory();
+  const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
+  const artifact = signSignalBatch(
+    assembleSignalBatch(state(), null, GENERATED_AT),
+    OPERATOR_PRIVATE_KEY,
+  );
+  const digest = sha256Hex(artifact);
+  const cid = cidV1FromSha256Hex(digest);
+  const [high, low] = feltPairFromSha256Hex(digest);
+  const stage = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
+  await stage.stage(artifact, cid, null);
+
+  const finalized = new FileFinalizedBatchStore(directory, "0xabc", operatorPublicKey);
+  await finalized.finalize({
+    artifact,
+    artifactSha256: digest,
+    artifactCid: cid,
+    transactionHash: "0xdd",
+    event: {
+      emitter: "0xabc",
+      sequence: "0x0",
+      batchSha256High: high,
+      batchSha256Low: low,
+      previousBatchSha256High: "0x0",
+      previousBatchSha256Low: "0x0",
+    },
+  });
+
+  const latest = await finalized.latest();
+  assert.deepEqual(latest, artifact);
+  const restarted = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
+  assert.equal(await restarted.load(latest), null);
+  await assert.rejects(
+    readFile(path.join(directory, "batches", "staged.json"), "utf8"),
+    (error: NodeJS.ErrnoException) => error.code === "ENOENT",
+  );
+
+  const next = signSignalBatch(
+    assembleSignalBatch(state(), latest, "2026-07-28T18:01:00.000Z"),
+    OPERATOR_PRIVATE_KEY,
+  );
+  assert.equal(
+    (await restarted.stage(next, cidV1FromSha256Hex(sha256Hex(next)), latest)).artifact.batch.sequence,
+    1,
+  );
+
+  const conflictDirectory = await makeDirectory();
+  const conflictingStage = new FileSignalBatchStageStore(
+    conflictDirectory,
+    "0xabc",
+    operatorPublicKey,
+  );
+  await conflictingStage.stage(artifact, cid, null);
+  const similarButDifferent = signSignalBatch(
+    assembleSignalBatch(state(), null, "2026-07-28T18:02:00.000Z"),
+    OPERATOR_PRIVATE_KEY,
+  );
+  await assert.rejects(
+    conflictingStage.load(similarButDifferent),
+    /does not follow latest finalized artifact/i,
+  );
+  assert.equal(
+    (await conflictingStage.load(null))?.artifactSha256,
+    digest,
+  );
+});
+
+test("normalizes Stark addresses and rejects out-of-field addresses or private scalars", () => {
+  assert.equal(
+    normalizeNonzeroStarkFieldElement("0X000ABC", "helper address"),
+    "0xabc",
+  );
+  assert.equal(
+    normalizeStarkCurvePrivateKey("0X000123", "operator private key"),
+    "0x123",
+  );
+  assert.throws(
+    () => normalizeNonzeroStarkFieldElement("0x0", "helper address"),
+    /helper address/i,
+  );
+  assert.throws(
+    () => normalizeNonzeroStarkFieldElement(
+      "0x800000000000011000000000000000000000000000000000000000000000001",
+      "helper address",
+    ),
+    /helper address/i,
+  );
+  assert.throws(
+    () => normalizeStarkCurvePrivateKey("0x0", "operator private key"),
+    /operator private key/i,
+  );
+  assert.throws(
+    () => normalizeStarkCurvePrivateKey(
+      `0x${ec.starkCurve.CURVE.n.toString(16)}`,
+      "operator private key",
+    ),
+    /operator private key/i,
+  );
 });
 
 test("selects only normal or one-ahead recovery and rejects divergence", () => {

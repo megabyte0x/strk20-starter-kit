@@ -24,6 +24,8 @@ import {
   assembleSignalBatch,
   buildSignalBatchAnchorCall,
   decideSignalBatchSequence,
+  normalizeNonzeroStarkFieldElement,
+  normalizeStarkCurvePrivateKey,
   signSignalBatch,
   type StagedSignalBatchRecord,
 } from "@/server/signal-batches";
@@ -47,22 +49,6 @@ function required(environment: AnchorBatchEnvironment, name: keyof AnchorBatchEn
   const value = environment[name]?.trim();
   if (!value) throw new Error(`${name} is required`);
   return value;
-}
-
-function normalizeNonzeroFelt(value: string, name: string): string {
-  if (!/^0x[0-9a-f]+$/i.test(value)) {
-    throw new Error(`${name} must be a nonzero Starknet hexadecimal felt`);
-  }
-  let normalized: string;
-  try {
-    normalized = num.toHex(num.toBigInt(value));
-  } catch {
-    throw new Error(`${name} must be a nonzero Starknet hexadecimal felt`);
-  }
-  if (normalized === "0x0") {
-    throw new Error(`${name} must be a nonzero Starknet hexadecimal felt`);
-  }
-  return normalized;
 }
 
 function rpcUrl(value: string): string {
@@ -192,7 +178,7 @@ async function prepareStage(input: {
 async function findRecoveryReceipt(
   provider: RpcProvider,
   stage: StagedSignalBatchRecord,
-): Promise<unknown> {
+): Promise<{ receipt: unknown; transactionHash: string }> {
   const selector = num.toHex(hash.getSelectorFromName("BatchAnchored"));
   const sequence = num.toHex(stage.artifact.batch.sequence);
   const transactionHashes = new Set<string>();
@@ -225,6 +211,7 @@ async function findRecoveryReceipt(
   try {
     matchAcceptedBatchAnchoredReceipt(receipt, {
       helperAddress: stage.helperAddress,
+      expectedTransactionHash: transactionHash,
       artifact: stage.artifact,
       artifactSha256: stage.artifactSha256,
     });
@@ -233,7 +220,7 @@ async function findRecoveryReceipt(
       cause: error,
     });
   }
-  return receipt;
+  return { receipt, transactionHash };
 }
 
 export async function anchorSignalBatch(
@@ -241,25 +228,24 @@ export async function anchorSignalBatch(
   now: () => Date = () => new Date(),
 ): Promise<string> {
   const dataDirectory = path.normalize(path.resolve(required(environment, "CANARY_DATA_DIR")));
-  const provider = new RpcProvider({
-    nodeUrl: rpcUrl(required(environment, "CANARY_SERVER_RPC_URL")),
-  });
-  const helperAddress = normalizeNonzeroFelt(
+  const nodeUrl = rpcUrl(required(environment, "CANARY_SERVER_RPC_URL"));
+  const helperAddress = normalizeNonzeroStarkFieldElement(
     required(environment, "CANARY_PUBLICATION_HELPER_ADDRESS"),
     "CANARY_PUBLICATION_HELPER_ADDRESS",
   );
-  const operatorAccountAddress = normalizeNonzeroFelt(
+  const operatorAccountAddress = normalizeNonzeroStarkFieldElement(
     required(environment, "CANARY_OPERATOR_ACCOUNT_ADDRESS"),
     "CANARY_OPERATOR_ACCOUNT_ADDRESS",
   );
-  const operatorAccountPrivateKey = normalizeNonzeroFelt(
+  const operatorAccountPrivateKey = normalizeStarkCurvePrivateKey(
     required(environment, "CANARY_OPERATOR_ACCOUNT_PRIVATE_KEY"),
     "CANARY_OPERATOR_ACCOUNT_PRIVATE_KEY",
   );
-  const operatorAttestationPrivateKey = required(
-    environment,
+  const operatorAttestationPrivateKey = normalizeStarkCurvePrivateKey(
+    required(environment, "CANARY_OPERATOR_ATTESTATION_PRIVATE_KEY"),
     "CANARY_OPERATOR_ATTESTATION_PRIVATE_KEY",
   );
+  const provider = new RpcProvider({ nodeUrl });
 
   const helperPublicKey = await helperView(
     provider,
@@ -297,6 +283,7 @@ export async function anchorSignalBatch(
   );
 
   let receipt: unknown;
+  let expectedTransactionHash: string;
   if (decision === "submit") {
     const account = new Account({
       provider,
@@ -313,6 +300,7 @@ export async function anchorSignalBatch(
       calldata: [...descriptor.calldata],
     };
     const submitted = await account.execute(call);
+    expectedTransactionHash = submitted.transaction_hash;
     receipt = unwrapReceipt(
       await provider.waitForTransaction(submitted.transaction_hash, {
         successStates: [
@@ -322,11 +310,14 @@ export async function anchorSignalBatch(
       }),
     );
   } else {
-    receipt = await findRecoveryReceipt(provider, stage);
+    const recovered = await findRecoveryReceipt(provider, stage);
+    receipt = recovered.receipt;
+    expectedTransactionHash = recovered.transactionHash;
   }
 
   const transactionHash = await finalizeAcceptedSignalBatch(finalizedStore, {
     helperAddress,
+    expectedTransactionHash,
     artifact: stage.artifact,
     artifactSha256: stage.artifactSha256,
     artifactCid: stage.artifactCid,
