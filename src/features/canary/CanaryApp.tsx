@@ -72,11 +72,14 @@ import styles from "./canary.module.css";
 import { storeDemoReleasedArtifact } from "./demo-artifact-store";
 import {
   clearPublicationRetry,
+  describePendingRelease,
+  discoverPublicationRecoveries,
   persistPublicationRetry,
   recordPublicationSubmission,
   retainPublicationRetry,
   resumeSubmittedPublicationRecoveries,
   restorePublicationRetry,
+  type PendingReleaseSummary,
   type PublicationRecoveryBinding,
 } from "./publication-recovery";
 import {
@@ -282,6 +285,7 @@ export default function CanaryApp() {
   const [releaseText, setReleaseText] = useState("");
   const [releaseChecked, setReleaseChecked] = useState(false);
   const [publicationRetry, setPublicationRetry] = useState<PublicationRetry | null>(null);
+  const [pendingReleases, setPendingReleases] = useState<PendingReleaseSummary[]>([]);
 
   const [reviewReports, setReviewReports] = useState<StoredReport[]>([]);
   const [reviewKey, setReviewKey] = useState<JsonWebKey | null>(null);
@@ -406,7 +410,10 @@ export default function CanaryApp() {
       } catch (error) {
         if (active) setBootMessage(error instanceof Error ? error.message : "Browser cryptography is unavailable.");
       } finally {
-        if (active) setBooting(false);
+        if (active) {
+          setBooting(false);
+          void refreshPendingReleases();
+        }
       }
     }
     void boot();
@@ -721,6 +728,12 @@ export default function CanaryApp() {
                 message: "Publication submitted and recovery saved; waiting for Starknet confirmation…",
               }));
             },
+            onChainRecovery: () => {
+              setFlow((current) => transition(current, {
+                type: "start",
+                message: "The wallet response ended without a transaction hash. Watching Starknet for your anchor for up to 10 minutes before treating the outcome as unknown — keep this tab open.",
+              }));
+            },
           });
         },
         publish: async (payload) => {
@@ -793,6 +806,17 @@ export default function CanaryApp() {
       setFlow((current) => transition(current, { type: "succeed", step: "feed", message: mode === "demo" ? "Local demo release stored in this browser; it is not chain-verifiable or publicly replicated." : "Public release event verified. The disclosure is now irreversible." }));
     } catch (error) {
       setFlow((current) => transition(current, { type: "fail", message: error instanceof Error ? error.message : "Public release failed." }));
+    } finally {
+      void refreshPendingReleases();
+    }
+  }
+
+  async function refreshPendingReleases() {
+    try {
+      const recoveries = await discoverPublicationRecoveries(window.localStorage);
+      setPendingReleases(recoveries.map((recovery) => describePendingRelease(recovery.retry)));
+    } catch {
+      // A malformed recovery store is surfaced by the boot and publish flows.
     }
   }
 
@@ -1427,6 +1451,30 @@ export default function CanaryApp() {
           </div>
           <button className={styles.textButton} onClick={() => void refreshFeed(feedSort)} type="button">Refresh feed</button>
         </div>
+        {pendingReleases.length ? (
+          <aside className={styles.pendingReleases} aria-label="Your pending releases">
+            <h2>Your pending releases</h2>
+            <p className={styles.pendingReleasesNote}>Visible only in this browser. A release enters the public feed after its on-chain anchor is verified.</p>
+            {pendingReleases.map((release) => (
+              <div className={styles.pendingRelease} key={release.reportId}>
+                <div className={styles.pendingReleaseHead}>
+                  <b>{release.title}</b>
+                  <span className={`${styles.pendingReleaseState} ${release.state.startsWith("blocked") ? styles.pendingReleaseBlocked : ""}`}>
+                    {release.state === "needs_wallet"
+                      ? "AWAITING WALLET ANCHOR"
+                      : release.state === "awaiting_confirmation"
+                        ? "ANCHOR SUBMITTED"
+                        : release.state === "blocked_unknown"
+                          ? "NEEDS RECONCILIATION"
+                          : "BLOCKED"}
+                  </span>
+                </div>
+                <small>Signed {new Date(release.publishedAt).toLocaleString()}</small>
+                <p>{release.guidance}</p>
+              </div>
+            ))}
+          </aside>
+        ) : null}
         <div className={styles.readerGrid}>
           <div className={styles.feedList}>
             {feedPosts.length ? feedPosts.map((post) => (

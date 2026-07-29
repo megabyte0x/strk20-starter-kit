@@ -7,6 +7,7 @@ import {
 import { canonicalJson, sha256CanonicalJson } from "./crypto";
 import {
   clearPublicationRetry,
+  describePendingRelease,
   discoverPublicationRecoveries,
   persistPublicationRetry,
   publicationRetryIndexStorageKey,
@@ -249,4 +250,37 @@ test("canonical completion clears only the selected report recovery record", asy
   assert.equal(storage.getItem(publicationRetryStorageKey(binding.reportId)), null);
   assert.equal(storage.getItem(publicationRetryStorageKey("report-2")), "unrelated");
   assert.equal(storage.getItem(publicationRetryIndexStorageKey()), null);
+});
+
+test("pending release summaries describe each recovery state with honest guidance", async () => {
+  const retry = await retryFixture();
+  const base = {
+    reportId: retry.artifact.reportId,
+    postId: retry.artifact.postId,
+    title: "Released report",
+    publishedAt: retry.artifact.publishedAt,
+  };
+
+  const needsWallet = describePendingRelease(retry);
+  assert.deepEqual(
+    { ...needsWallet, guidance: undefined },
+    { ...base, state: "needs_wallet", guidance: undefined },
+  );
+  assert.match(needsWallet.guidance, /signed but its on-chain anchor was never submitted/);
+
+  const submitted = describePendingRelease({ ...retry, pendingTransactionHash: "0xabc" });
+  assert.equal(submitted.state, "awaiting_confirmation");
+  assert.match(submitted.guidance, /No second wallet request/);
+  assert.equal(
+    describePendingRelease({ ...retry, acceptedTransactionHash: "0xabc" }).state,
+    "awaiting_confirmation",
+  );
+
+  const unknown = describePendingRelease({ ...retry, blockedReason: "unknown_submission" });
+  assert.equal(unknown.state, "blocked_unknown");
+  assert.match(unknown.guidance, /outcome is unknown/);
+
+  const terminal = describePendingRelease({ ...retry, blockedReason: "terminal_anchor" });
+  assert.equal(terminal.state, "blocked_terminal");
+  assert.match(terminal.guidance, /cannot be replaced/);
 });

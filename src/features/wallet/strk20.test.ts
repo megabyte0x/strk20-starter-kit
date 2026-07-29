@@ -203,6 +203,14 @@ test("publication wallet helper classifies a no-hash transport failure as ambigu
       waitForTransaction: async () => {
         throw new Error("must not wait without a transaction hash");
       },
+    },
+    {
+      eventSource: {
+        getBlockNumber: async () => 1,
+        getEvents: async () => ({ events: [] }),
+      },
+      intervalMs: 1,
+      timeoutMs: 20,
     }),
     (error: unknown) =>
       error !== null &&
@@ -211,6 +219,170 @@ test("publication wallet helper classifies a no-hash transport failure as ambigu
       error.code === "submission_unknown" &&
       !("transactionHash" in error && error.transactionHash),
   );
+});
+
+test("a wallet payload rejection retries instantly without watching the chain", async () => {
+  let recoveryPolls = 0;
+  let recoveryAnnounced = false;
+  await assert.rejects(
+    submitReportPublication({
+      account: {
+        strk20InvokeTransaction: async () => {
+          throw new Error("INVALID_REQUEST_PAYLOAD: token felt is zero padded");
+        },
+      } as never,
+      specs: ["0.10"],
+      chain: snConstants.StarknetChainId.SN_SEPOLIA,
+      token: "0x1",
+      amount: "0x2",
+      recipient: "0x3",
+      helper: "0x4",
+      reportId: "report-1",
+      releasedArtifactSha256: `0x${"11".repeat(32)}`,
+      authorPublicKey: "0x7",
+      onChainRecovery: () => {
+        recoveryAnnounced = true;
+      },
+    }, {
+      waitForTransaction: async () => {
+        throw new Error("must not wait without a transaction hash");
+      },
+    }, {
+      eventSource: {
+        getBlockNumber: async () => 1,
+        getEvents: async () => {
+          recoveryPolls += 1;
+          return { events: [] };
+        },
+      },
+      intervalMs: 1,
+      timeoutMs: 5_000,
+    }),
+    (error: unknown) =>
+      error !== null &&
+      typeof error === "object" &&
+      "code" in error &&
+      error.code === "known_not_submitted",
+  );
+  assert.equal(recoveryAnnounced, false, "no chain watch is announced for a pre-submission rejection");
+  const pollsAtRejection = recoveryPolls;
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.ok(
+    recoveryPolls <= pollsAtRejection + 1,
+    "the chain watch stops once the pre-submission rejection settles",
+  );
+});
+
+test("an ambiguous wallet failure announces the chain watch before resolving", async () => {
+  const order: string[] = [];
+  const transactionHash = await submitReportPublication({
+    account: {
+      strk20InvokeTransaction: async () => {
+        throw new Error("wallet response channel closed");
+      },
+    } as never,
+    specs: ["0.10"],
+    chain: snConstants.StarknetChainId.SN_SEPOLIA,
+    token: "0x1",
+    amount: "0x2",
+    recipient: "0x3",
+    helper: "0x4",
+    reportId: "report-1",
+    releasedArtifactSha256: `0x${"11".repeat(32)}`,
+    authorPublicKey: "0x7",
+    onChainRecovery: () => {
+      order.push("announced");
+    },
+  }, {
+    waitForTransaction: async () => ({ execution_status: "SUCCEEDED" }),
+  }, {
+    eventSource: {
+      getBlockNumber: async () => 1,
+      getEvents: async () => {
+        order.push("polled");
+        return { events: [{ transaction_hash: "0xabc" }] };
+      },
+    },
+    intervalMs: 1,
+    timeoutMs: 5_000,
+  });
+  assert.equal(transactionHash, "0xabc");
+  assert.ok(order.includes("announced"), "the ambiguous failure announces the chain watch");
+});
+
+test("publication wallet helper recovers a landed transaction from the ReportPublished event", async () => {
+  const seenFilters: any[] = [];
+  const submittedHashes: string[] = [];
+  let waitCalls = 0;
+  const transactionHash = await submitReportPublication({
+    account: {
+      strk20InvokeTransaction: async () => {
+        throw new Error("wallet response channel closed");
+      },
+    } as never,
+    specs: ["0.10"],
+    chain: snConstants.StarknetChainId.SN_SEPOLIA,
+    token: "0x1",
+    amount: "0x2",
+    recipient: "0x3",
+    helper: "0x4",
+    reportId: "report-1",
+    releasedArtifactSha256: `0x${"11".repeat(32)}`,
+    authorPublicKey: "0x7",
+    onSubmitted: (hash) => {
+      submittedHashes.push(hash);
+    },
+  }, {
+    waitForTransaction: async (hash: string) => {
+      waitCalls += 1;
+      assert.equal(hash, "0xabc");
+      return { execution_status: "SUCCEEDED" };
+    },
+  }, {
+    eventSource: {
+      getBlockNumber: async () => 100,
+      getEvents: async (filter) => {
+        seenFilters.push(filter);
+        return { events: [{ transaction_hash: "0xabc" }] };
+      },
+    },
+    intervalMs: 1,
+    timeoutMs: 5_000,
+  });
+  assert.equal(transactionHash, "0xabc");
+  assert.deepEqual(submittedHashes, ["0xabc"]);
+  assert.equal(waitCalls, 1);
+  assert.equal(seenFilters[0].keys.length, 3, "selector, any sequence, then report id hash");
+  assert.equal(seenFilters[0].keys[0][0], num.toHex(hash.starknetKeccak("ReportPublished")));
+  assert.deepEqual(seenFilters[0].keys[1], []);
+  assert.equal(seenFilters[0].keys[2][0], num.toHex(hash.starknetKeccak("report-1")));
+});
+
+test("publication wallet helper accepts the ReportPublished event while the wallet promise hangs", async () => {
+  const transactionHash = await submitReportPublication({
+    account: {
+      strk20InvokeTransaction: () => new Promise(() => {}),
+    } as never,
+    specs: ["0.10"],
+    chain: snConstants.StarknetChainId.SN_SEPOLIA,
+    token: "0x1",
+    amount: "0x2",
+    recipient: "0x3",
+    helper: "0x4",
+    reportId: "report-1",
+    releasedArtifactSha256: `0x${"11".repeat(32)}`,
+    authorPublicKey: "0x7",
+  }, {
+    waitForTransaction: async () => ({ execution_status: "SUCCEEDED" }),
+  }, {
+    eventSource: {
+      getBlockNumber: async () => 100,
+      getEvents: async () => ({ events: [{ transaction_hash: "0xdef" }] }),
+    },
+    intervalMs: 1,
+    timeoutMs: 5_000,
+  });
+  assert.equal(transactionHash, "0xdef");
 });
 
 test("report commitment actions reject a zero or malformed token address", () => {

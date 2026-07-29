@@ -327,3 +327,54 @@ export function clearPublicationRetry(
     throw new Error("Browser storage could not clear completed publication recovery.");
   }
 }
+
+export interface PendingReleaseSummary {
+  reportId: string;
+  postId: string;
+  title: string;
+  publishedAt: string;
+  state: "needs_wallet" | "awaiting_confirmation" | "blocked_unknown" | "blocked_terminal";
+  guidance: string;
+}
+
+// Summarize a persisted recovery for the author-facing pending-release strip,
+// so an interrupted release stays visible instead of silently disappearing
+// from the public feed until its anchor is verified.
+export function describePendingRelease(retry: PublicationRetry): PendingReleaseSummary {
+  const base = {
+    reportId: retry.artifact.reportId,
+    postId: retry.artifact.postId,
+    title: retry.artifact.publicPackage.title,
+    publishedAt: retry.artifact.publishedAt,
+  };
+  if (retry.blockedReason === "terminal_anchor") {
+    return {
+      ...base,
+      state: "blocked_terminal",
+      guidance:
+        "The accepted transaction is not a canonical publication anchor and cannot be replaced. Reconcile the configured helper and receipt.",
+    };
+  }
+  if (retry.blockedReason === "unknown_submission") {
+    return {
+      ...base,
+      state: "blocked_unknown",
+      guidance:
+        "The wallet submission outcome is unknown. Reconcile the wallet or chain before retrying; the signed artifact is preserved.",
+    };
+  }
+  if (retry.acceptedTransactionHash || retry.pendingTransactionHash) {
+    return {
+      ...base,
+      state: "awaiting_confirmation",
+      guidance:
+        "The anchor transaction is submitted and is rechecked automatically when this app loads. No second wallet request will be made.",
+    };
+  }
+  return {
+    ...base,
+    state: "needs_wallet",
+    guidance:
+      "The release is signed but its on-chain anchor was never submitted. Continue from your submission session to anchor it; retrying reuses the same signed artifact.",
+  };
+}

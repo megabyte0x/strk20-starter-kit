@@ -2090,3 +2090,63 @@
   .submitStepper li:nth-child(n + 3) { border-top: 1px solid var(--ink); }
   .confirmationSheet dl div { grid-template-columns: 1fr; gap: 5px; }
 }
+
+.pendingReleases {
+  display: grid;
+  gap: .5rem;
+  margin-bottom: 20px;
+  padding: .9rem 1rem;
+  border: 2px solid var(--ink);
+  background: var(--paper-bright);
+}
+
+.pendingReleases h2 {
+  margin: 0;
+  font: 700 11px/1 var(--font-mono-ui), monospace;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.pendingReleasesNote {
+  margin: 0;
+  font-size: .78rem;
+  opacity: .75;
+}
+
+.pendingRelease {
+  display: grid;
+  gap: .3rem;
+  padding-top: .6rem;
+  border-top: 1px solid var(--rule);
+}
+
+.pendingRelease small {
+  font: 600 10px/1 var(--font-mono-ui), monospace;
+  letter-spacing: 0.08em;
+  opacity: .7;
+}
+
+.pendingRelease p {
+  margin: 0;
+  font-size: .82rem;
+}
+
+.pendingReleaseHead {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+.pendingReleaseState {
+  font: 700 10px/1 var(--font-mono-ui), monospace;
+  letter-spacing: 0.12em;
+  padding: .2rem .45rem;
+  border: 1px solid var(--ink);
+}
+
+.pendingReleaseBlocked {
+  color: var(--paper-bright);
+  background: var(--ink);
+}

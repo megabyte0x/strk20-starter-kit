@@ -30,6 +30,7 @@ export type Strk20FailureCode =
   | "proof_failed"
   | "submission_failed"
   | "submission_unknown"
+  | "known_not_submitted"
   | "reverted"
   | "confirmation_delayed";
 
@@ -82,13 +83,49 @@ export async function waitForCommitmentRecorded(
     isSettled?: () => boolean;
   },
 ): Promise<string | null> {
+  return waitForHelperEvent(provider, {
+    ...input,
+    keys: [[feltForText("CommitmentRecorded")], [input.reportIdHash]],
+  });
+}
+
+/**
+ * Recover a publication transaction hash by watching the publication helper's
+ * ReportPublished event for `reportIdHash`. The report id hash is the third
+ * event key, after the selector and the assigned report sequence.
+ */
+export async function waitForReportPublished(
+  provider: CommitmentEventSource,
+  input: {
+    helper: string;
+    reportIdHash: string;
+    intervalMs?: number;
+    timeoutMs?: number;
+    isSettled?: () => boolean;
+  },
+): Promise<string | null> {
+  return waitForHelperEvent(provider, {
+    ...input,
+    keys: [[feltForText("ReportPublished")], [], [input.reportIdHash]],
+  });
+}
+
+async function waitForHelperEvent(
+  provider: CommitmentEventSource,
+  input: {
+    helper: string;
+    keys: string[][];
+    intervalMs?: number;
+    timeoutMs?: number;
+    isSettled?: () => boolean;
+  },
+): Promise<string | null> {
   const intervalMs = input.intervalMs ?? 10_000;
   const timeoutMs = input.timeoutMs ?? 600_000;
-  const selector = feltForText("CommitmentRecorded");
   const startedAt = Date.now();
   let fromBlock = 0;
   try {
-    // Small look-back so a commitment mined moments before polling starts is
+    // Small look-back so an event emitted moments before polling starts is
     // still observed.
     fromBlock = Math.max(0, (await provider.getBlockNumber()) - 60);
   } catch {
@@ -99,7 +136,7 @@ export async function waitForCommitmentRecorded(
     try {
       const { events } = await provider.getEvents({
         address: toWalletFelt(input.helper),
-        keys: [[selector], [input.reportIdHash]],
+        keys: input.keys,
         from_block: { block_number: fromBlock },
         to_block: "latest",
         chunk_size: 5,
@@ -186,6 +223,18 @@ function classifyWalletError(error: unknown): Strk20ActionError {
     );
   }
   return new Strk20ActionError("submission_failed", message || "Wallet submission failed.");
+}
+
+// Wallet errors that provably precede submission: the request never reached
+// the network, so retrying is safe and no chain reconciliation is needed.
+function walletReportsNotSubmitted(error: unknown): boolean {
+  const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  return (
+    message.includes("invalid_request_payload") ||
+    message.includes("invalid request payload") ||
+    message.includes("api_version_not_supported") ||
+    message.includes("unlisted_network")
+  );
 }
 
 function objectValue(value: unknown): Record<string, unknown> | undefined {
@@ -374,8 +423,14 @@ export async function submitReportPublication(
     releasedArtifactSha256: string;
     authorPublicKey: string;
     onSubmitted?: (transactionHash: string) => void | Promise<void>;
+    onChainRecovery?: () => void;
   },
   waiter?: PublicationWaiter,
+  recovery?: {
+    eventSource?: CommitmentEventSource;
+    intervalMs?: number;
+    timeoutMs?: number;
+  },
 ): Promise<string> {
   const gate = walletGate({
     account: input.account,
@@ -394,19 +449,60 @@ export async function submitReportPublication(
       error instanceof Error ? error.message : "Publication action configuration is invalid.",
     );
   }
+  // The wallet promise can be lost while STRK20 proving finishes and the
+  // transaction still lands, consuming the one-time report id hash. Watch the
+  // helper's ReportPublished event for this report id alongside the wallet
+  // response and accept whichever signal arrives first; only report an unknown
+  // submission after event recovery also comes up empty.
+  let settled = false;
+  const eventRecovery = waitForReportPublished(
+    recovery?.eventSource
+      ?? (myFrontendProviders[gate.providerIndex] as unknown as CommitmentEventSource),
+    {
+      helper: input.helper,
+      reportIdHash: feltForText(input.reportId),
+      intervalMs: recovery?.intervalMs,
+      timeoutMs: recovery?.timeoutMs,
+      isSettled: () => settled,
+    },
+  );
   let transactionHash: string;
   try {
-    const result = await input.account.strk20InvokeTransaction(actions);
-    transactionHash = result.transaction_hash;
-  } catch (error) {
-    const classified = classifyWalletError(error);
-    if (classified.code === "submission_failed") {
-      throw new Strk20ActionError(
-        "submission_unknown",
-        "The wallet response ended before a transaction hash was returned. Reconcile the wallet or chain before retrying.",
+    transactionHash = await new Promise<string>((resolve, reject) => {
+      input.account.strk20InvokeTransaction(actions).then(
+        (result) => resolve(result.transaction_hash),
+        (error) => {
+          const classified = classifyWalletError(error);
+          if (classified.code !== "submission_failed") {
+            reject(classified);
+            return;
+          }
+          if (walletReportsNotSubmitted(error)) {
+            reject(new Strk20ActionError(
+              "known_not_submitted",
+              "The wallet rejected this request before submitting anything. Fix the request and retry safely.",
+            ));
+            return;
+          }
+          input.onChainRecovery?.();
+          eventRecovery.then((recovered) => {
+            if (recovered === null) {
+              reject(new Strk20ActionError(
+                "submission_unknown",
+                "The wallet response ended before a transaction hash was returned. Reconcile the wallet or chain before retrying.",
+              ));
+            } else {
+              resolve(recovered);
+            }
+          }, reject);
+        },
       );
-    }
-    throw classified;
+      eventRecovery.then((recovered) => {
+        if (recovered !== null) resolve(recovered);
+      }, () => {});
+    });
+  } finally {
+    settled = true;
   }
   try {
     await input.onSubmitted?.(transactionHash);
