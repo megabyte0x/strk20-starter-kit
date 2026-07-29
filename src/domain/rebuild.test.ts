@@ -137,15 +137,22 @@ function signedBatch(
   const tipAggregates = overrides.tipAggregates ?? [
     { postId: "post-1", tipBoost: 0, walletTipPoints: [], tipsOpen: true },
   ];
-  const batch = buildSignalBatch({
-    sequence,
+  const batch: SignalBatch = {
+    ...buildSignalBatch({
+      sequence,
+      reportCount: 1,
+      previousSignedArtifact: previous,
+      generatedAt: `2026-07-28T13:0${sequence + 1}:00.000Z`,
+      votes: [vote()],
+      tipAggregates: [
+        { postId: "post-1", tipBoost: 0, walletTipPoints: [], tipsOpen: true },
+      ],
+    }),
     reportCount: tipAggregates.length,
-    previousSignedArtifact: previous,
-    generatedAt: `2026-07-28T13:0${sequence + 1}:00.000Z`,
     votes,
     tipAggregates,
     ...overrides,
-  });
+  };
   return {
     version: "canary-signed-signal-batch-v1",
     batch,

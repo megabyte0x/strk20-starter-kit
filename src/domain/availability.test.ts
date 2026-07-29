@@ -155,7 +155,9 @@ function rawBatch(overrides: Record<string, unknown> = {}): Record<string, unkno
 function batch(
   sequence: number,
   previousSignedArtifact: SignedSignalBatchArtifact | null,
-  overrides: Partial<Pick<SignalBatch, "votes" | "tipAggregates" | "generatedAt">> = {},
+  overrides: Partial<
+    Pick<SignalBatch, "reportCount" | "votes" | "tipAggregates" | "generatedAt">
+  > = {},
 ): SignalBatch {
   return buildSignalBatch({
     sequence,
@@ -336,6 +338,7 @@ test("uses the exact signal-batch attestation domain and unsigned batch digest",
 test("builds a full signal snapshot", () => {
   const first = signedBatch(batch(0, null));
   const second = batch(1, first, {
+    reportCount: 2,
     votes: [vote(), vote({ postId: "post-2", walletAddress: "0x2", intentId: "intent-2" })],
     tipAggregates: [
       { postId: "post-1", tipBoost: 1.5, walletTipPoints: [1, 2], tipsOpen: true },
@@ -345,6 +348,57 @@ test("builds a full signal snapshot", () => {
 
   assert.equal(second.votes.length, 2);
   assert.equal(second.tipAggregates.length, 2);
+});
+
+test("rejects a signal snapshot whose aggregate count does not match report count", () => {
+  assert.throws(
+    () => buildSignalBatch({
+      sequence: 0,
+      reportCount: 0,
+      previousSignedArtifact: null,
+      generatedAt: "2026-07-28T13:00:00.000Z",
+      votes: [],
+      tipAggregates: [
+        { postId: "post-1", tipBoost: 1.5, walletTipPoints: [1, 2], tipsOpen: true },
+      ],
+    }),
+    /full signal snapshot/,
+  );
+});
+
+test("rejects duplicate normalized voter/post states at batch construction", () => {
+  assert.throws(
+    () => buildSignalBatch({
+      sequence: 0,
+      reportCount: 1,
+      previousSignedArtifact: null,
+      generatedAt: "2026-07-28T13:00:00.000Z",
+      votes: [
+        vote({ walletAddress: "0x01", direction: "up" }),
+        vote({ walletAddress: "0x1", direction: "down", intentId: "intent-2" }),
+      ],
+      tipAggregates: [
+        { postId: "post-1", tipBoost: 1.5, walletTipPoints: [1, 2], tipsOpen: true },
+      ],
+    }),
+    /full signal snapshot/,
+  );
+});
+
+test("rejects noncanonical values at batch construction", () => {
+  assert.throws(
+    () => buildSignalBatch({
+      sequence: 0,
+      reportCount: 1,
+      previousSignedArtifact: null,
+      generatedAt: "today",
+      votes: [vote()],
+      tipAggregates: [
+        { postId: "post-1", tipBoost: 1.5, walletTipPoints: [1, 2], tipsOpen: true },
+      ],
+    }),
+    /full signal snapshot/,
+  );
 });
 
 test("links a batch to the previous signed artifact digest", () => {
@@ -419,12 +473,13 @@ test("rejects a bad operator attestation", () => {
 });
 
 test("rejects duplicate voter/post states using normalized wallet identity", () => {
-  const duplicateVotes = signedBatch(batch(0, null, {
+  const duplicateVotes = signedBatch({
+    ...batch(0, null),
     votes: [
       vote({ walletAddress: "0x01", direction: "up" }),
       vote({ walletAddress: "0x1", direction: "down", intentId: "intent-2" }),
     ],
-  }));
+  });
 
   assert.equal(
     verifySignedBatchChain([duplicateVotes], OPERATOR_PUBLIC_KEY, verifyStarkSignature),
@@ -433,12 +488,13 @@ test("rejects duplicate voter/post states using normalized wallet identity", () 
 });
 
 test("rejects duplicate per-post tip aggregates", () => {
-  const duplicateTips = signedBatch(batch(0, null, {
+  const duplicateTips = signedBatch({
+    ...batch(0, null),
     tipAggregates: [
       { postId: "post-1", tipBoost: 1, walletTipPoints: [1], tipsOpen: true },
       { postId: "post-1", tipBoost: 2, walletTipPoints: [2], tipsOpen: false },
     ],
-  }));
+  });
 
   assert.equal(
     verifySignedBatchChain([duplicateTips], OPERATOR_PUBLIC_KEY, verifyStarkSignature),

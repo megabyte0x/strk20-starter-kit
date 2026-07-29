@@ -251,7 +251,7 @@ export function buildSignalBatch(input: {
   votes: SignalBatch["votes"];
   tipAggregates: SignalBatch["tipAggregates"];
 }): SignalBatch {
-  return {
+  const batch: SignalBatch = {
     sequence: input.sequence,
     reportCount: input.reportCount,
     previousBatchSha256: input.previousSignedArtifact
@@ -261,6 +261,10 @@ export function buildSignalBatch(input: {
     votes: input.votes,
     tipAggregates: input.tipAggregates,
   };
+  if (!signalBatch(batch) || !hasUniqueSnapshotState(batch)) {
+    throw new TypeError("Signal batch must be a full signal snapshot");
+  }
+  return batch;
 }
 
 function hasUniqueSnapshotState(batch: SignalBatch): boolean {
