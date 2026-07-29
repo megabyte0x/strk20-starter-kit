@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
@@ -44,6 +44,10 @@ async function makeDirectory(): Promise<string> {
   const directory = await mkdtemp(path.join(os.tmpdir(), "canary-batch-stage-test-"));
   temporaryDirectories.push(directory);
   return directory;
+}
+
+function stagedPath(directory: string, sequence: number): string {
+  return path.join(directory, "batches", "staged", `${sequence}.json`);
 }
 
 function previousArtifact(): SignedSignalBatchArtifact {
@@ -412,7 +416,7 @@ test("atomically stages and reuses the exact signed artifact", async () => {
   assert.equal(first.helperAddress, "0xabc");
   assert.equal(first.operatorAttestationPublicKey, operatorPublicKey);
   assert.equal(
-    await readFile(path.join(directory, "batches", "staged.json"), "utf8"),
+    await readFile(stagedPath(directory, 0), "utf8"),
     canonicalJson(first),
   );
 
@@ -424,7 +428,7 @@ test("atomically stages and reuses the exact signed artifact", async () => {
     await store.stage(later, cidV1FromSha256Hex(sha256Hex(later)), null),
     first,
   );
-  await store.clearExact(digest);
+  await store.clearExact(0, digest);
   assert.equal(await store.load(null), null);
 });
 
@@ -437,7 +441,7 @@ test("rejects staged mutation, corruption, and finalized-link mismatch", async (
     OPERATOR_PRIVATE_KEY,
   );
   await store.stage(artifact, cidV1FromSha256Hex(sha256Hex(artifact)), null);
-  const stagePath = path.join(directory, "batches", "staged.json");
+  const stagePath = stagedPath(directory, 0);
   const parsed = JSON.parse(await readFile(stagePath, "utf8")) as Record<string, unknown>;
   parsed.artifactSha256 = `0x${"ff".repeat(32)}`;
   await writeFile(stagePath, canonicalJson(parsed));
@@ -449,10 +453,8 @@ test("rejects staged mutation, corruption, and finalized-link mismatch", async (
   const otherDirectory = await makeDirectory();
   const otherStore = new FileSignalBatchStageStore(otherDirectory, "0xabc", operatorPublicKey);
   await otherStore.stage(artifact, cidV1FromSha256Hex(sha256Hex(artifact)), null);
-  await assert.rejects(
-    otherStore.load(previousArtifact()),
-    /staged signal batch does not follow latest finalized artifact/i,
-  );
+  assert.equal(await otherStore.load(previousArtifact()), null);
+  assert.equal((await readFile(stagedPath(otherDirectory, 0), "utf8")).length > 0, true);
 });
 
 test("rejects an invalid operator attestation before the first stage write", async () => {
@@ -472,7 +474,7 @@ test("rejects an invalid operator attestation before the first stage write", asy
   assert.equal(await store.load(null), null);
 });
 
-test("clears only an exact stage already finalized across the crash window", async () => {
+test("leaves a finalized prior-sequence stage harmless across the crash window", async () => {
   const directory = await makeDirectory();
   const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
   const artifact = signSignalBatch(
@@ -505,39 +507,84 @@ test("clears only an exact stage already finalized across the crash window", asy
   assert.deepEqual(latest, artifact);
   const restarted = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
   assert.equal(await restarted.load(latest), null);
-  await assert.rejects(
-    readFile(path.join(directory, "batches", "staged.json"), "utf8"),
-    (error: NodeJS.ErrnoException) => error.code === "ENOENT",
-  );
+  assert.equal(await readFile(stagedPath(directory, 0), "utf8"), canonicalJson(
+    await stage.load(null),
+  ));
 
   const next = signSignalBatch(
     assembleSignalBatch(state(), latest, "2026-07-28T18:01:00.000Z"),
     OPERATOR_PRIVATE_KEY,
   );
-  assert.equal(
-    (await restarted.stage(next, cidV1FromSha256Hex(sha256Hex(next)), latest)).artifact.batch.sequence,
-    1,
+  const nextDigest = sha256Hex(next);
+  const nextRecord = await restarted.stage(
+    next,
+    cidV1FromSha256Hex(nextDigest),
+    latest,
   );
+  assert.equal(nextRecord.artifact.batch.sequence, 1);
+  assert.deepEqual((await readdir(path.join(directory, "batches", "staged"))).sort(), [
+    "0.json",
+    "1.json",
+  ]);
 
-  const conflictDirectory = await makeDirectory();
-  const conflictingStage = new FileSignalBatchStageStore(
-    conflictDirectory,
-    "0xabc",
-    operatorPublicKey,
+  await assert.rejects(
+    restarted.clearExact(0, `0x${"ff".repeat(32)}`),
+    /different staged signal batch/i,
   );
-  await conflictingStage.stage(artifact, cid, null);
-  const similarButDifferent = signSignalBatch(
-    assembleSignalBatch(state(), null, "2026-07-28T18:02:00.000Z"),
+  assert.deepEqual(await restarted.load(latest), nextRecord);
+  await restarted.clearExact(0, digest);
+  assert.deepEqual(await restarted.load(latest), nextRecord);
+  assert.deepEqual(await readdir(path.join(directory, "batches", "staged")), ["1.json"]);
+});
+
+test("elects one immutable canonical winner when two seq1 candidates race", async () => {
+  const directory = await makeDirectory();
+  const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
+  const previous = signSignalBatch(
+    assembleSignalBatch(state(), null, GENERATED_AT),
     OPERATOR_PRIVATE_KEY,
   );
-  await assert.rejects(
-    conflictingStage.load(similarButDifferent),
-    /does not follow latest finalized artifact/i,
+  const firstCandidate = signSignalBatch(
+    assembleSignalBatch(state(), previous, "2026-07-28T18:01:00.000Z"),
+    OPERATOR_PRIVATE_KEY,
   );
+  const secondCandidate = signSignalBatch(
+    assembleSignalBatch(state(), previous, "2026-07-28T18:02:00.000Z"),
+    OPERATOR_PRIVATE_KEY,
+  );
+  const firstStore = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
+  const secondStore = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
+
+  let release!: () => void;
+  const barrier = new Promise<void>((resolve) => { release = resolve; });
+  const firstRun = (async () => {
+    await barrier;
+    return firstStore.stage(
+      firstCandidate,
+      cidV1FromSha256Hex(sha256Hex(firstCandidate)),
+      previous,
+    );
+  })();
+  const secondRun = (async () => {
+    await barrier;
+    return secondStore.stage(
+      secondCandidate,
+      cidV1FromSha256Hex(sha256Hex(secondCandidate)),
+      previous,
+    );
+  })();
+  release();
+
+  const [firstResult, secondResult] = await Promise.all([firstRun, secondRun]);
+  assert.deepEqual(firstResult, secondResult);
   assert.equal(
-    (await conflictingStage.load(null))?.artifactSha256,
-    digest,
+    [sha256Hex(firstCandidate), sha256Hex(secondCandidate)].includes(
+      firstResult.artifactSha256,
+    ),
+    true,
   );
+  assert.equal(await readFile(stagedPath(directory, 1), "utf8"), canonicalJson(firstResult));
+  assert.deepEqual(await readdir(path.join(directory, "batches", "staged")), ["1.json"]);
 });
 
 test("normalizes Stark addresses and rejects out-of-field addresses or private scalars", () => {

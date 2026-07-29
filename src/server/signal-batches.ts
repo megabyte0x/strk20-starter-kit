@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ec, num } from "starknet";
 import { anchorBatchCalldata } from "@/contracts/canaryPublication";
@@ -36,7 +36,6 @@ const STAGE_FIELDS = [
   "artifactSha256",
   "artifactCid",
 ] as const;
-const PROCESS_STAGE_QUEUES = new Map<string, Promise<void>>();
 
 export type StarkFeltInput = string | number | bigint;
 
@@ -202,17 +201,6 @@ export function buildSignalBatchAnchorCall(
   };
 }
 
-function serializedStageOperation<T>(stagePath: string, operation: () => Promise<T>): Promise<T> {
-  const key = path.normalize(path.resolve(stagePath));
-  const predecessor = PROCESS_STAGE_QUEUES.get(key) ?? Promise.resolve();
-  const run = predecessor.then(operation);
-  const tail = run.then(() => undefined, () => undefined);
-  PROCESS_STAGE_QUEUES.set(key, tail);
-  return run.finally(() => {
-    if (PROCESS_STAGE_QUEUES.get(key) === tail) PROCESS_STAGE_QUEUES.delete(key);
-  });
-}
-
 function snapshotArtifact(value: unknown): SignedSignalBatchArtifact {
   if (!isSignedSignalBatchArtifactStructure(value)) {
     throw new Error("Malformed staged signal batch");
@@ -224,9 +212,9 @@ function snapshotArtifact(value: unknown): SignedSignalBatchArtifact {
   return snapshot;
 }
 
-/** Crash-safe, non-finalized staging under `<dataDir>/batches/staged.json`. */
+/** Immutable crash-safe staging under `<dataDir>/batches/staged/<sequence>.json`. */
 export class FileSignalBatchStageStore {
-  private readonly stagePath: string;
+  private readonly stageDirectory: string;
   private readonly helperAddress: string;
   private readonly operatorPublicKey: string;
 
@@ -235,10 +223,10 @@ export class FileSignalBatchStageStore {
     helperAddress: StarkFeltInput,
     operatorAttestationPublicKey: StarkFeltInput,
   ) {
-    this.stagePath = path.join(
+    this.stageDirectory = path.join(
       path.normalize(path.resolve(dataDirectory)),
       "batches",
-      "staged.json",
+      "staged",
     );
     this.helperAddress = normalizedFelt(helperAddress, "publication helper address", {
       nonzero: true,
@@ -253,56 +241,77 @@ export class FileSignalBatchStageStore {
   load(
     previousFinalizedArtifact: SignedSignalBatchArtifact | null,
   ): Promise<StagedSignalBatchRecord | null> {
-    return this.serialized(() => this.readStage(previousFinalizedArtifact));
+    const sequence = this.expectedNextSequence(previousFinalizedArtifact);
+    return this.readStage(this.pathForSequence(sequence), sequence, previousFinalizedArtifact);
   }
 
-  stage(
+  async stage(
     artifactInput: SignedSignalBatchArtifact,
     artifactCid: string,
     previousFinalizedArtifact: SignedSignalBatchArtifact | null,
   ): Promise<StagedSignalBatchRecord> {
     const artifact = snapshotArtifact(artifactInput);
-    return this.serialized(async () => {
-      const existing = await this.readStage(previousFinalizedArtifact);
-      if (existing !== null) return existing;
+    const record = this.makeRecord(artifact, artifactCid, previousFinalizedArtifact);
+    const sequence = record.artifact.batch.sequence;
+    const stagePath = this.pathForSequence(sequence);
+    const temporaryPath = path.join(
+      this.stageDirectory,
+      `.${sequence}.${process.pid}.${randomUUID()}.tmp`,
+    );
+    await mkdir(this.stageDirectory, { recursive: true });
+    try {
+      await writeFile(temporaryPath, canonicalJson(record), {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
 
-      const record = this.makeRecord(artifact, artifactCid, previousFinalizedArtifact);
-      const temporaryPath = `${this.stagePath}.${process.pid}.${randomUUID()}.tmp`;
-      await mkdir(path.dirname(this.stagePath), { recursive: true });
-      try {
-        await writeFile(temporaryPath, canonicalJson(record), {
-          encoding: "utf8",
-          mode: 0o600,
-          flag: "wx",
-        });
+      for (;;) {
         try {
-          await link(temporaryPath, this.stagePath);
+          await link(temporaryPath, stagePath);
+          return record;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-          const winner = await this.readStage(previousFinalizedArtifact);
-          if (winner === null) throw new Error("Failed to preserve staged signal batch");
-          return winner;
+          const winner = await this.readStage(
+            stagePath,
+            sequence,
+            previousFinalizedArtifact,
+          );
+          if (winner !== null) return winner;
         }
-        return record;
-      } finally {
-        await rm(temporaryPath, { force: true }).catch(() => undefined);
       }
-    });
+    } finally {
+      await rm(temporaryPath, { force: true }).catch(() => undefined);
+    }
   }
 
-  clearExact(artifactSha256: string): Promise<void> {
-    return this.serialized(async () => {
-      const record = await this.readStage(undefined);
-      if (record === null) return;
-      if (record.artifactSha256 !== artifactSha256) {
-        throw new Error("Refusing to clear a different staged signal batch");
-      }
-      await rm(this.stagePath);
-    });
+  async clearExact(sequence: number, artifactSha256: string): Promise<void> {
+    const stagePath = this.pathForSequence(sequence);
+    const record = await this.readStage(stagePath, sequence, undefined);
+    if (record === null) return;
+    if (record.artifactSha256 !== artifactSha256) {
+      throw new Error("Refusing to clear a different staged signal batch");
+    }
+    await rm(stagePath);
   }
 
-  private serialized<T>(operation: () => Promise<T>): Promise<T> {
-    return serializedStageOperation(this.stagePath, operation);
+  private pathForSequence(sequence: number): string {
+    if (!Number.isSafeInteger(sequence) || sequence < 0) {
+      throw new Error("Invalid staged signal batch sequence");
+    }
+    return path.join(this.stageDirectory, `${sequence}.json`);
+  }
+
+  private expectedNextSequence(
+    previousFinalizedArtifact: SignedSignalBatchArtifact | null,
+  ): number {
+    const sequence = previousFinalizedArtifact === null
+      ? 0
+      : previousFinalizedArtifact.batch.sequence + 1;
+    if (!Number.isSafeInteger(sequence) || sequence < 0) {
+      throw new Error("Invalid latest finalized signal batch sequence");
+    }
+    return sequence;
   }
 
   private makeRecord(
@@ -335,11 +344,13 @@ export class FileSignalBatchStageStore {
   }
 
   private async readStage(
+    stagePath: string,
+    sequence: number,
     previousFinalizedArtifact: SignedSignalBatchArtifact | null | undefined,
   ): Promise<StagedSignalBatchRecord | null> {
     let raw: string;
     try {
-      raw = await readFile(this.stagePath, "utf8");
+      raw = await readFile(stagePath, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
@@ -356,6 +367,7 @@ export class FileSignalBatchStageStore {
         candidate.version !== STAGE_VERSION ||
         candidate.helperAddress !== this.helperAddress ||
         candidate.operatorAttestationPublicKey !== this.operatorPublicKey ||
+        artifact.batch.sequence !== sequence ||
         candidate.artifactSha256 !== sha256Hex(artifact) ||
         candidate.artifactCid !== cidV1FromSha256Hex(candidate.artifactSha256) ||
         !verifyStarkSignature(
@@ -367,14 +379,6 @@ export class FileSignalBatchStageStore {
         throw new Error("Malformed staged signal batch");
       }
       if (previousFinalizedArtifact !== undefined) {
-        if (
-          previousFinalizedArtifact !== null &&
-          candidate.artifactSha256 === sha256Hex(previousFinalizedArtifact) &&
-          canonicalJson(artifact) === canonicalJson(previousFinalizedArtifact)
-        ) {
-          await this.removeObservedStage(raw);
-          return null;
-        }
         this.validateArtifactLink(artifact, previousFinalizedArtifact);
       }
       return candidate;
@@ -389,37 +393,11 @@ export class FileSignalBatchStageStore {
     }
   }
 
-  private async removeObservedStage(observedRaw: string): Promise<void> {
-    const quarantinePath = `${this.stagePath}.${process.pid}.${randomUUID()}.clearing`;
-    try {
-      await rename(this.stagePath, quarantinePath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
-    }
-
-    const movedRaw = await readFile(quarantinePath, "utf8");
-    if (movedRaw !== observedRaw) {
-      try {
-        await link(quarantinePath, this.stagePath);
-        await rm(quarantinePath);
-      } catch (error) {
-        throw new Error("Staged signal batch changed during exact cleanup", {
-          cause: error,
-        });
-      }
-      throw new Error("Staged signal batch changed during exact cleanup");
-    }
-    await rm(quarantinePath);
-  }
-
   private validateArtifactLink(
     artifact: SignedSignalBatchArtifact,
     previousFinalizedArtifact: SignedSignalBatchArtifact | null,
   ): void {
-    const expectedSequence = previousFinalizedArtifact === null
-      ? 0
-      : previousFinalizedArtifact.batch.sequence + 1;
+    const expectedSequence = this.expectedNextSequence(previousFinalizedArtifact);
     const expectedPrevious = previousFinalizedArtifact === null
       ? null
       : sha256Hex(previousFinalizedArtifact);

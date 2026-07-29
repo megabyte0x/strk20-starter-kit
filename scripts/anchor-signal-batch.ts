@@ -323,7 +323,7 @@ export async function anchorSignalBatch(
     artifactCid: stage.artifactCid,
     receipt,
   });
-  await stageStore.clearExact(stage.artifactSha256);
+  await stageStore.clearExact(stage.artifact.batch.sequence, stage.artifactSha256);
   return transactionHash;
 }
 
