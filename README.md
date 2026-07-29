@@ -62,6 +62,39 @@ hotScore = redditHot(supportScore, publishedAt)
 
 Tips are aggregated per HMAC wallet ID before conversion. Below-minimum tips remain claimable but add no ranking points; only chain-confirmed, organization-reconciled tips are claimable or rankable. Exact amounts, totals, payer identities, wallet HMACs, transaction hashes, and payout destinations are absent from public DTOs.
 
+## Decentralized availability
+
+Canary publishes two complete, content-addressed artifacts: an immutable, author-signed `ReleasedReportArtifact` and an operator-attested `SignedSignalBatchArtifact` containing a full snapshot of public signals. Their CID and SHA-256 identify the exact canonical UTF-8 JSON bytes, with no newline, whitespace wrapper, or other envelope; the publication wallet domain is exactly `CANARY_PUBLISH:V1`. A report is independently checked against its author signature and `ReportPublished` event. Persisted service-mode wallet votes include independently verifiable signatures; tip buckets, tip boost, and `tipsOpen` are Canary-operator-attested aggregates, not organization-signed claims.
+
+In real mode, only posts with accepted `ReportPublished` anchors appear. Live repository votes or tips do not change real-feed totals: the latest accepted `BatchAnchored` full snapshot replaces all prior public signal state, and anchored reports newer than that batch receive deterministic empty votes, zero boost, and open tips. The anchor identifies the complete released-report artifact, not only its nested public package.
+
+### Configuration and trust root
+
+Start with `.env.example`. Real mode requires `CANARY_SERVER_RPC_URL` plus matching, nonzero `CANARY_PUBLICATION_HELPER_ADDRESS` and `NEXT_PUBLIC_CANARY_PUBLICATION_HELPER_ADDRESS`. `CANARY_IPFS_API_URL` optionally enables best-effort replication to a Kubo API; `NEXT_PUBLIC_CANARY_IPFS_GATEWAY` is UI-only and enables browser links to replicated artifacts. The operator command additionally requires four operator-command variables: `CANARY_DATA_DIR`, `CANARY_OPERATOR_ACCOUNT_ADDRESS`, `CANARY_OPERATOR_ACCOUNT_PRIVATE_KEY`, and `CANARY_OPERATOR_ATTESTATION_PRIVATE_KEY`.
+
+Request handlers never load either operator private key. Verifiers and strangers read the attestation public key from `get_operator_attestation_public_key()` on the explicitly configured helper, never from an organization DTO or trusted environment variable.
+
+There is no recorded deployment of this publication helper. `cairo/address.md` is an older unlabeled/mainnet echo-helper record and supplies neither publication-helper network evidence nor constructor evidence. Operators must provide a verified helper address; do not reuse or promote the address in that file.
+
+### Operator batch runbook
+
+1. Set the real-mode RPC/helper variables and all four operator-command variables listed above; configure `CANARY_IPFS_API_URL` only when a reachable Kubo API should receive public artifacts.
+2. Run `yarn anchor-batch`. The command builds and signs the next full snapshot from the local repository, stores the exact canonical artifact and durable stage locally, and attempts Kubo replication when configured.
+3. The operator submits exactly `anchor_batch(sequence, batch_sha256_high, batch_sha256_low)`, whose digest limbs identify the complete signed batch artifact. Finalization requires an accepted matching `BatchAnchored` receipt before the local finalized snapshot advances and the exact stage is cleared.
+4. Retry the same command after a crash or uncertain submission. It reuses the exact staged artifact, reconciles an already-accepted sequence and digest from chain, or submits once when the helper still expects that sequence; ambiguity or mismatched evidence fails closed.
+
+Report publication has the same immutable-anchor boundary. Once an exact artifact anchor is accepted, an exact retry may repair local/IPFS replication without a second wallet action or anchor verification. Pending and reverted paths retain the exact artifact; retryable reverts may resubmit that artifact, while ambiguous or terminal evidence fails closed. None is treated as canonical without an accepted matching anchor.
+
+Anyone can rebuild the feed from RPC and IPFS only, without the Canary API, repository, organization registry, or trusted server state:
+
+```bash
+yarn rebuild-feed --rpc-url <RPC_URL> --helper-address <ADDRESS> [--ipfs-gateway <URL>] [--out <FILE>]
+```
+
+The command requires an explicit helper address and fails the whole rebuild on invalid events, bytes, signatures, snapshot links, or feed invariants. See the [independent rebuild specification](docs/rebuild-spec.md) for the exact verification rules.
+
+Service-mode voter address, intent, signature, and chain ID are deliberately published only inside signed batch artifacts so strangers can verify them; ordinary post/feed DTOs omit those proof fields. Demo votes remain local and non-verifiable. Exact tip amounts, payers, transactions, and payout details remain private; only operator-attested buckets, boost, and tip-open state enter public snapshots.
+
 ## Privacy boundary
 
 Inside STRK20, private transfers hide the ordinary sender/receiver/token/amount graph from public observers. Deposits and withdrawals, interaction timing, endpoints, wallet/browser/IP metadata, distinctive amounts, information known to Canary or the organization, and authorized disclosure can still correlate or reveal information. Deposit screening is protocol-enforced; self-hosted proving is not a bypass.
