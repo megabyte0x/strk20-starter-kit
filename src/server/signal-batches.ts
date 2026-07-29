@@ -311,6 +311,33 @@ export class FileSignalBatchStageStore {
     await rm(stagePath);
   }
 
+  async clearFinalizedSubmittedTransaction(
+    finalizedArtifactInput: SignedSignalBatchArtifact | null,
+  ): Promise<void> {
+    if (finalizedArtifactInput === null) return;
+    const finalizedArtifact = snapshotArtifact(finalizedArtifactInput);
+    const sequence = finalizedArtifact.batch.sequence;
+    const stage = await this.readStage(this.pathForSequence(sequence), sequence, undefined);
+    if (stage === null) {
+      try {
+        await readFile(this.submittedPathForSequence(sequence), "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+        throw error;
+      }
+      throw new Error("Refusing to clear a submitted transaction without its immutable stage");
+    }
+    if (
+      stage.artifactSha256 !== sha256Hex(finalizedArtifact) ||
+      canonicalJson(stage.artifact) !== canonicalJson(finalizedArtifact)
+    ) {
+      throw new Error("Refusing to clear a submitted transaction for a different finalized batch");
+    }
+    const submitted = await this.loadSubmittedTransaction(stage);
+    if (submitted === null) return;
+    await this.clearSubmittedTransaction(stage, submitted.transactionHash);
+  }
+
   async recordSubmittedTransaction(
     stage: StagedSignalBatchRecord,
     transactionHashInput: StarkFeltInput,

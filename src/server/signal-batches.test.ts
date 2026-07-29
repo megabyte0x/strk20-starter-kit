@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
@@ -520,6 +520,48 @@ test("journals one normalized submitted transaction for the exact immutable stag
   );
   await store.clearSubmittedTransaction(stage, "0xdd");
   assert.equal(await store.loadSubmittedTransaction(stage), null);
+});
+
+test("restart clears only an exact prior-sequence journal already finalized locally", async () => {
+  const directory = await makeDirectory();
+  const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
+  const store = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
+  const artifact = signSignalBatch(
+    assembleSignalBatch(state(), null, GENERATED_AT),
+    OPERATOR_PRIVATE_KEY,
+  );
+  const stage = await store.stage(
+    artifact,
+    cidV1FromSha256Hex(sha256Hex(artifact)),
+    null,
+  );
+  await store.recordSubmittedTransaction(stage, "0xdd");
+
+  const restarted = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
+  await restarted.clearFinalizedSubmittedTransaction(artifact);
+  await assert.rejects(access(submittedPath(directory, 0)), { code: "ENOENT" });
+  assert.equal(await readFile(stagedPath(directory, 0), "utf8"), canonicalJson(stage));
+
+  await store.recordSubmittedTransaction(stage, "0xee");
+  const journalPath = submittedPath(directory, 0);
+  const differentFinalizedArtifact = signSignalBatch(
+    assembleSignalBatch(state(), null, "2026-07-28T13:06:00.000Z"),
+    OPERATOR_PRIVATE_KEY,
+  );
+  await assert.rejects(
+    restarted.clearFinalizedSubmittedTransaction(differentFinalizedArtifact),
+    /different finalized batch/i,
+  );
+  assert.equal((await store.loadSubmittedTransaction(stage))?.transactionHash, "0xee");
+
+  const corrupt = JSON.parse(await readFile(journalPath, "utf8")) as Record<string, unknown>;
+  corrupt.artifactSha256 = `0x${"ff".repeat(32)}`;
+  await writeFile(journalPath, canonicalJson(corrupt));
+  await assert.rejects(
+    restarted.clearFinalizedSubmittedTransaction(artifact),
+    /malformed submitted signal batch transaction/i,
+  );
+  assert.equal(await readFile(journalPath, "utf8"), canonicalJson(corrupt));
 });
 
 test("leaves a finalized prior-sequence stage harmless across the crash window", async () => {

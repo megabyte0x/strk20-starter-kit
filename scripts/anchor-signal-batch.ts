@@ -148,6 +148,7 @@ async function helperView(
 
 async function prepareStage(input: {
   dataDirectory: string;
+  stageStore: FileSignalBatchStageStore;
   helperAddress: string;
   operatorPublicKey: string;
   operatorPrivateKey: string;
@@ -158,11 +159,7 @@ async function prepareStage(input: {
   stageStore: FileSignalBatchStageStore;
   stage: StagedSignalBatchRecord;
 }> {
-  const stageStore = new FileSignalBatchStageStore(
-    input.dataDirectory,
-    input.helperAddress,
-    input.operatorPublicKey,
-  );
+  const stageStore = input.stageStore;
   const contentStore = selectContentStore({
     dataDirectory: input.dataDirectory,
     ipfsApiUrl: input.ipfsApiUrl,
@@ -311,11 +308,12 @@ export async function reconcileSubmittedTransaction(
     : undefined;
   if (
     hashMatches &&
-    (finality === "REJECTED" || execution === "REJECTED" || execution === "REVERTED")
+    (finality === "ACCEPTED_ON_L1" || finality === "ACCEPTED_ON_L2") &&
+    execution === "REVERTED"
   ) {
     return {
       status: "retryable",
-      reason: execution === "REVERTED" ? "TRANSACTION_REVERTED" : "TRANSACTION_REJECTED",
+      reason: "TRANSACTION_REVERTED",
     };
   }
 
@@ -373,8 +371,15 @@ export async function anchorSignalBatch(
     operatorPublicKey,
   );
   const previous = await finalizedStore.latest();
-  const { stageStore, stage } = await prepareStage({
+  const stageStore = new FileSignalBatchStageStore(
     dataDirectory,
+    helperAddress,
+    operatorPublicKey,
+  );
+  await stageStore.clearFinalizedSubmittedTransaction(previous);
+  const { stage } = await prepareStage({
+    dataDirectory,
+    stageStore,
     helperAddress,
     operatorPublicKey,
     operatorPrivateKey: operatorAttestationPrivateKey,

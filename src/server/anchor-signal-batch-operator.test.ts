@@ -117,29 +117,66 @@ test("a submitted journal reconciles only its exact transaction and fails closed
   );
 });
 
-test("only a definitive submitted transaction rejection permits deliberate retry", async () => {
+test("only a definitive reverted receipt permits deliberate retry", async () => {
+  const stage = staged();
+  const journal = submitted(stage);
+  const receipt = {
+    transaction_hash: "0xdd",
+    finality_status: "ACCEPTED_ON_L2",
+    execution_status: "REVERTED",
+    events: [],
+  };
+  const resolution = await operator.reconcileSubmittedTransaction(
+    { async getTransactionReceipt() { return receipt; } },
+    stage,
+    journal,
+  );
+  assert.equal(resolution.status, "retryable");
+});
+
+test("malformed submitted receipt statuses and hashes remain ambiguous", async () => {
   const stage = staged();
   const journal = submitted(stage);
   for (const receipt of [
     {
       transaction_hash: "0xdd",
       finality_status: "REJECTED",
+      events: [],
+    },
+    {
+      transaction_hash: "0xdd",
+      finality_status: "RECEIVED",
       execution_status: "REJECTED",
+      events: [],
+    },
+    {
+      transaction_hash: "0xee",
+      finality_status: "REJECTED",
+      events: [],
+    },
+    {
+      finality_status: "REJECTED",
+      events: [],
+    },
+    {
+      transaction_hash: "0xdd",
       events: [],
     },
     {
       transaction_hash: "0xdd",
       finality_status: "ACCEPTED_ON_L2",
-      execution_status: "REVERTED",
+      execution_status: "REJECTED",
       events: [],
     },
   ]) {
-    const resolution = await operator.reconcileSubmittedTransaction(
-      { async getTransactionReceipt() { return receipt; } },
-      stage,
-      journal,
+    await assert.rejects(
+      operator.reconcileSubmittedTransaction(
+        { async getTransactionReceipt() { return receipt; } },
+        stage,
+        journal,
+      ),
+      /pending or ambiguous/i,
     );
-    assert.equal(resolution.status, "retryable");
   }
 });
 

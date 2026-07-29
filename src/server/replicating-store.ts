@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -39,6 +39,7 @@ interface ReplicationLedgerLockOptions {
   timeoutMs: number;
   pollMs: number;
   staleMs: number;
+  beforeStaleTakeover?: () => Promise<void>;
 }
 
 interface ReplicationLedgerLockOwner {
@@ -370,22 +371,7 @@ export class ReplicatingContentStore implements ContentStore {
           await rm(this.lockDirectory, { recursive: true, force: true }).catch(() => undefined);
           throw error;
         }
-        return async () => {
-          let current: ReplicationLedgerLockOwner | null = null;
-          try {
-            current = lockOwner(JSON.parse(await readFile(ownerPath, "utf8")) as unknown);
-          } catch {
-            // Ownership validation below fails closed.
-          }
-          if (
-            current?.ownerId !== owner.ownerId ||
-            current.target !== this.ledgerPath ||
-            current.pid !== process.pid
-          ) {
-            throw new Error("Replication ledger lock ownership changed before release");
-          }
-          await rm(this.lockDirectory, { recursive: true });
-        };
+        return this.lockRelease(owner, this.lockDirectory);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
@@ -399,58 +385,73 @@ export class ReplicatingContentStore implements ContentStore {
   }
 
   private async reclaimStaleLock(): Promise<boolean> {
-    let observedRaw: string | undefined;
-    let observedOwner: ReplicationLedgerLockOwner | null = null;
+    let observedOwner: ReplicationLedgerLockOwner;
     let ageMilliseconds: number;
+    let lockModifiedAt: number;
     try {
-      const lockStats = await stat(this.lockDirectory);
-      ageMilliseconds = Date.now() - lockStats.mtimeMs;
-      try {
-        observedRaw = await readFile(path.join(this.lockDirectory, "owner.json"), "utf8");
-        observedOwner = lockOwner(JSON.parse(observedRaw) as unknown);
-        if (observedOwner) {
-          ageMilliseconds = Date.now() - Date.parse(observedOwner.acquiredAt);
-        }
-      } catch {
-        observedOwner = null;
-      }
+      lockModifiedAt = (await stat(this.lockDirectory)).mtimeMs;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
       throw error;
     }
-    if (ageMilliseconds <= this.lockOptions.staleMs) return false;
+    try {
+      const raw = await readFile(path.join(this.lockDirectory, "owner.json"), "utf8");
+      const parsed = lockOwner(JSON.parse(raw) as unknown);
+      if (parsed === null) return false;
+      observedOwner = parsed;
+      ageMilliseconds = Date.now() - Date.parse(observedOwner.acquiredAt);
+      if (!Number.isFinite(ageMilliseconds)) ageMilliseconds = Date.now() - lockModifiedAt;
+    } catch {
+      return false;
+    }
     if (
-      observedOwner &&
-      (observedOwner.target !== this.ledgerPath || processIsRunning(observedOwner.pid))
+      ageMilliseconds <= this.lockOptions.staleMs ||
+      observedOwner.target !== this.ledgerPath ||
+      processIsRunning(observedOwner.pid)
     ) {
       return false;
     }
 
-    const quarantine = `${this.lockDirectory}.${process.pid}.${randomUUID()}.stale`;
+    await this.lockOptions.beforeStaleTakeover?.();
+    const tombstoneRoot = `${this.lockDirectory}.reclaimed`;
+    const tombstone = path.join(
+      tombstoneRoot,
+      createHash("sha256").update(observedOwner.ownerId).digest("hex"),
+    );
+    await mkdir(tombstoneRoot, { recursive: true });
     try {
-      await rename(this.lockDirectory, quarantine);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-      throw error;
-    }
-    try {
-      if (observedRaw !== undefined) {
-        const movedRaw = await readFile(path.join(quarantine, "owner.json"), "utf8");
-        if (movedRaw !== observedRaw) {
-          throw new Error("Replication ledger lock changed during stale takeover");
-        }
-      }
-      await rm(quarantine, { recursive: true });
+      await rename(this.lockDirectory, tombstone);
       return true;
     } catch (error) {
-      try {
-        await rename(quarantine, this.lockDirectory);
-      } catch {
-        // A competing owner now controls the canonical lock path; keep the
-        // quarantined evidence rather than deleting an unverified lock.
-      }
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return true;
+      if (code === "EEXIST" || code === "ENOTEMPTY") return false;
       throw error;
     }
+  }
+
+  private lockRelease(
+    owner: ReplicationLedgerLockOwner,
+    directory: string,
+  ): () => Promise<void> {
+    return async () => {
+      let current: ReplicationLedgerLockOwner | null = null;
+      try {
+        current = lockOwner(
+          JSON.parse(await readFile(path.join(directory, "owner.json"), "utf8")) as unknown,
+        );
+      } catch {
+        // Ownership validation below fails closed.
+      }
+      if (
+        current?.ownerId !== owner.ownerId ||
+        current.target !== this.ledgerPath ||
+        current.pid !== process.pid
+      ) {
+        throw new Error("Replication ledger lock ownership changed before release");
+      }
+      await rm(directory, { recursive: true });
+    };
   }
 
   private async readLocalArtifact(digest: string, cid: string): Promise<Uint8Array> {

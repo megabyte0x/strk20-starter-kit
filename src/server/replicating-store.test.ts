@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -533,6 +534,93 @@ test("a live ledger lock times out without mutation and a stale dead-owner lock 
   );
   assert.equal((await createStore(staleDirectory).putPublicArtifact(REPORT)).replication, "replicated");
   await assert.rejects(access(staleLock), { code: "ENOENT" });
+});
+
+test("an existing tombstone prevents stale authorization from moving a replacement live lock", async () => {
+  const directory = await makeDirectory();
+  const lockDirectory = path.join(directory, "replication.json.lock");
+  const target = path.join(directory, "replication.json");
+  const lockOptions = { timeoutMs: 80, pollMs: 5, staleMs: 0 };
+  let replaced = false;
+  let liveRaw = "";
+  const replaceWithLiveOwner = async () => {
+    if (replaced) return;
+    replaced = true;
+    await rm(lockDirectory, { recursive: true });
+    await mkdir(lockDirectory);
+    liveRaw = owner("replacement-live-owner", process.pid, new Date().toISOString());
+    await writeFile(path.join(lockDirectory, "owner.json"), liveRaw);
+  };
+  const store = new (
+    ReplicatingContentStore as unknown as new (
+      root: string,
+      target: ReplicationTarget,
+      now?: () => Date,
+      options?: typeof lockOptions & { beforeStaleTakeover?: () => Promise<void> },
+    ) => ReplicatingContentStore
+  )(
+    directory,
+    targetFrom(async (bytes) => ({ cid: rawCid(bytes) })),
+    undefined,
+    { ...lockOptions, beforeStaleTakeover: replaceWithLiveOwner },
+  );
+  const owner = (
+    ownerId: string,
+    pid: number,
+    acquiredAt: string,
+  ) => JSON.stringify({
+    version: "canary-replication-ledger-lock-v1",
+    ownerId,
+    pid,
+    target,
+    acquiredAt,
+  });
+  await mkdir(lockDirectory, { recursive: true });
+  await writeFile(
+    path.join(lockDirectory, "owner.json"),
+    owner("stale-owner", 2_147_483_647, "2000-01-01T00:00:00.000Z"),
+  );
+  const tombstone = path.join(
+    `${lockDirectory}.reclaimed`,
+    createHash("sha256").update("stale-owner").digest("hex"),
+  );
+  await mkdir(tombstone, { recursive: true });
+  await writeFile(path.join(tombstone, "owner.json"), "permanent tombstone");
+
+  await assert.rejects(store.putPublicArtifact(REPORT), /lock.*timed out/i);
+  assert.equal(replaced, true);
+  assert.equal(await readFile(path.join(lockDirectory, "owner.json"), "utf8"), liveRaw);
+  assert.equal(await readFile(path.join(tombstone, "owner.json"), "utf8"), "permanent tombstone");
+  await assert.rejects(access(target), { code: "ENOENT" });
+});
+
+test("an orphaned tombstone with no canonical lock still permits acquisition", async () => {
+  const directory = await makeDirectory();
+  const lockDirectory = path.join(directory, "replication.json.lock");
+  const tombstone = path.join(
+    `${lockDirectory}.reclaimed`,
+    createHash("sha256").update("stale-owner").digest("hex"),
+  );
+  await mkdir(tombstone, { recursive: true });
+  await writeFile(path.join(tombstone, "owner.json"), "orphaned tombstone");
+  const lockOptions = { timeoutMs: 30, pollMs: 5, staleMs: 0 };
+  const store = new (
+    ReplicatingContentStore as unknown as new (
+      root: string,
+      target: ReplicationTarget,
+      now?: () => Date,
+      options?: typeof lockOptions,
+    ) => ReplicatingContentStore
+  )(
+    directory,
+    targetFrom(async (bytes) => ({ cid: rawCid(bytes) })),
+    undefined,
+    lockOptions,
+  );
+
+  assert.equal((await store.putPublicArtifact(REPORT)).replication, "replicated");
+  assert.equal(await readFile(path.join(tombstone, "owner.json"), "utf8"), "orphaned tombstone");
+  await assert.rejects(access(lockDirectory), { code: "ENOENT" });
 });
 
 test("retry fails closed when local bytes are corrupt and never calls the target", async () => {
