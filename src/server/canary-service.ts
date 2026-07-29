@@ -207,6 +207,15 @@ export class CanaryService {
     this.tokenKey = createHash("sha256").update(options.serverSecret).digest();
   }
 
+  private requireActionablePost(state: DatabaseState, postId: string): PostRecord {
+    const post = state.posts.find((candidate) => candidate.id === postId);
+    const requiredStatus = this.options.availabilityConfig.mode === "demo"
+      ? "demo"
+      : "anchored";
+    if (!post || post.publicationStatus !== requiredStatus) throw notFound("Post");
+    return post;
+  }
+
   async listOrganizations(): Promise<PublicOrganizationDto[]> {
     const state = await this.options.repository.read();
     return state.organizations.filter((organization) => organization.active).map(publicOrganization);
@@ -574,8 +583,7 @@ export class CanaryService {
   }) {
     const signature = [...input.signature];
     const state = await this.options.repository.read();
-    const post = state.posts.find((candidate) => candidate.id === input.postId);
-    if (!post) throw notFound("Post");
+    this.requireActionablePost(state, input.postId);
     const typedData = walletVoteTypedData({
       postId: input.postId,
       direction: input.direction,
@@ -600,8 +608,7 @@ export class CanaryService {
     };
 
     const postId = await this.options.repository.transaction((draft) => {
-      const currentPost = draft.posts.find((candidate) => candidate.id === input.postId);
-      if (!currentPost) throw notFound("Post");
+      const currentPost = this.requireActionablePost(draft, input.postId);
       const existing = draft.votes.find(
         (vote) => vote.postId === input.postId && vote.walletId === walletId,
       );
@@ -643,8 +650,7 @@ export class CanaryService {
   }) {
     const walletId = this.walletId(input.payerWalletAddress);
     const pending = await this.options.repository.transaction((draft) => {
-      const post = draft.posts.find((candidate) => candidate.id === input.postId);
-      if (!post) throw notFound("Post");
+      const post = this.requireActionablePost(draft, input.postId);
       if (post.payoutState === "closed") {
         throw new DomainError("TIPS_CLOSED", "Tips are closed after the first confirmed payout", 409);
       }
@@ -674,8 +680,7 @@ export class CanaryService {
     let verification;
     try {
       const state = await this.options.repository.read();
-      const post = state.posts.find((candidate) => candidate.id === input.postId);
-      if (!post) throw notFound("Post");
+      const post = this.requireActionablePost(state, input.postId);
       verification = await this.options.reconciler.reconcile({
         action: "tip",
         transactionHash: input.transactionHash,
@@ -711,8 +716,7 @@ export class CanaryService {
 
   async createChallenge(postId: string) {
     const state = await this.options.repository.read();
-    const post = state.posts.find((candidate) => candidate.id === postId);
-    if (!post) throw notFound("Post");
+    const post = this.requireActionablePost(state, postId);
     const report = state.reports.find((candidate) => candidate.id === post.reportId);
     if (!report) throw notFound("Report");
     const createdAt = this.now();
@@ -735,6 +739,7 @@ export class CanaryService {
     const message = canonicalJson(payload);
     const messageHash = starkMessageHash(payload);
     await this.options.repository.transaction((draft) => {
+      this.requireActionablePost(draft, postId);
       draft.challenges.push({
         id: challengeId,
         postId: post.id,
@@ -773,6 +778,7 @@ export class CanaryService {
     signature: StarkSignature;
   }) {
     const state = await this.options.repository.read();
+    this.requireActionablePost(state, input.postId);
     const challenge = state.challenges.find(
       (candidate) => candidate.id === input.challengeId && candidate.postId === input.postId,
     );
@@ -801,6 +807,7 @@ export class CanaryService {
     }
 
     await this.options.repository.transaction((draft) => {
+      this.requireActionablePost(draft, input.postId);
       const current = draft.challenges.find((candidate) => candidate.id === input.challengeId);
       if (!current) throw notFound("Challenge");
       if (current.status === "consumed") {
@@ -843,6 +850,7 @@ export class CanaryService {
     rewardAddress: string;
     transactionHash: string;
   }) {
+    this.requireActionablePost(await this.options.repository.read(), input.postId);
     const claim = this.decodeClaimToken(input.claimToken);
     if (claim.postId !== input.postId) throw conflict("Claim token is bound to another post");
     if (new Date(claim.expiresAt).getTime() <= this.now().getTime()) {
@@ -850,8 +858,7 @@ export class CanaryService {
     }
     const tokenFingerprint = this.secretHmac(input.claimToken);
     const reservation = await this.options.repository.transaction((draft) => {
-      const post = draft.posts.find((candidate) => candidate.id === input.postId);
-      if (!post) throw notFound("Post");
+      const post = this.requireActionablePost(draft, input.postId);
       if (post.payoutState === "closed") {
         const existing = draft.payouts.find((candidate) => candidate.id === post.payoutId);
         if (
@@ -899,8 +906,7 @@ export class CanaryService {
     let verification;
     try {
       const state = await this.options.repository.read();
-      const post = state.posts.find((candidate) => candidate.id === input.postId);
-      if (!post) throw notFound("Post");
+      const post = this.requireActionablePost(state, input.postId);
       verification = await this.options.reconciler.reconcile({
         action: "payout",
         transactionHash: input.transactionHash,
@@ -1085,6 +1091,7 @@ export class CanaryService {
     kind: "chain" | "demo",
   ) {
     return this.options.repository.transaction((draft) => {
+      this.requireActionablePost(draft, postId);
       const tip = draft.tips.find(
         (candidate) => candidate.postId === postId && candidate.transactionHash === transactionHash,
       );
@@ -1105,8 +1112,7 @@ export class CanaryService {
     return this.options.repository.transaction((draft) => {
       const payout = draft.payouts.find((candidate) => candidate.id === payoutId);
       if (!payout) throw notFound("Payout");
-      const post = draft.posts.find((candidate) => candidate.id === payout.postId);
-      if (!post) throw notFound("Post");
+      const post = this.requireActionablePost(draft, payout.postId);
       payout.status = status;
       payout.reconciled = reconciled;
       payout.confirmationKind = kind;

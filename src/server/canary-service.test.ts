@@ -1193,6 +1193,152 @@ test("an invalid wallet verification persists no vote proof", async () => {
   assert.equal((await repository.read()).votes.length, 0);
 });
 
+test("pending and failed real posts reject public actions before verification or persistence", async () => {
+  let walletVerificationCalls = 0;
+  let reconciliationCalls = 0;
+  const { repository, service, post } = await publishedFixture({
+    walletVoteVerifier: {
+      async verify() {
+        walletVerificationCalls += 1;
+        return { kind: "chain", valid: true };
+      },
+    },
+    reconciler: {
+      async reconcile() {
+        reconciliationCalls += 1;
+        return { kind: "chain", transactionStatus: "confirmed", reconciled: true };
+      },
+    },
+  });
+
+  for (const publicationStatus of ["pending", "failed"] as const) {
+    await repository.transaction((state) => {
+      state.posts[0].publicationStatus = publicationStatus;
+    });
+    await assert.rejects(
+      service.vote({
+        postId: post.id,
+        walletAddress: "0x999",
+        direction: "up",
+        intentId: `${publicationStatus}-vote`,
+        signature: validWalletSignature,
+      }),
+      expectDomainCode("NOT_FOUND"),
+    );
+    await assert.rejects(
+      service.tip({
+        postId: post.id,
+        payerWalletAddress: "0x888",
+        amount: "100",
+        transactionHash: publicationStatus === "pending" ? "0x301" : "0x302",
+      }),
+      expectDomainCode("NOT_FOUND"),
+    );
+    await assert.rejects(
+      service.createChallenge(post.id),
+      expectDomainCode("NOT_FOUND"),
+    );
+  }
+
+  const state = await repository.read();
+  assert.equal(walletVerificationCalls, 0);
+  assert.equal(reconciliationCalls, 0);
+  assert.equal(state.votes.length, 0);
+  assert.equal(state.tips.length, 0);
+  assert.equal(state.challenges.length, 0);
+});
+
+test("claim and payout recheck actionability before consuming or reconciling", async () => {
+  let reconciliationCalls = 0;
+  const { repository, service, post, report } = await publishedFixture({
+    reconciler: {
+      async reconcile() {
+        reconciliationCalls += 1;
+        return { kind: "chain", transactionStatus: "confirmed", reconciled: true };
+      },
+    },
+  });
+  await service.tip({
+    postId: post.id,
+    payerWalletAddress: "0x888",
+    amount: "100",
+    transactionHash: "0x303",
+  });
+  const challenge = await service.createChallenge(post.id);
+  await repository.transaction((state) => {
+    state.posts[0].publicationStatus = "pending";
+  });
+
+  await assert.rejects(
+    service.claim({
+      postId: post.id,
+      challengeId: challenge.id,
+      reportHash: report.reportHash,
+      authorPublicKey: report.authorPublicKey,
+      signature: validSignature,
+    }),
+    expectDomainCode("NOT_FOUND"),
+  );
+  assert.equal((await repository.read()).challenges[0].status, "active");
+
+  await repository.transaction((state) => {
+    state.posts[0].publicationStatus = "anchored";
+  });
+  const claim = await service.claim({
+    postId: post.id,
+    challengeId: challenge.id,
+    reportHash: report.reportHash,
+    authorPublicKey: report.authorPublicKey,
+    signature: validSignature,
+  });
+  await repository.transaction((state) => {
+    state.posts[0].publicationStatus = "failed";
+  });
+
+  await assert.rejects(
+    service.payout({
+      postId: post.id,
+      claimToken: claim.claimToken,
+      rewardAddress: "0x777",
+      transactionHash: "0x304",
+    }),
+    expectDomainCode("NOT_FOUND"),
+  );
+  const state = await repository.read();
+  assert.equal(reconciliationCalls, 1, "only the prerequisite anchored tip reconciles");
+  assert.equal(state.payouts.length, 0);
+  assert.equal(state.posts[0].payoutState, "open");
+});
+
+test("demo services reject an anchored post before wallet verification", async () => {
+  let walletVerificationCalls = 0;
+  const { repository, service, post } = await publishedFixture({
+    mode: "demo",
+    walletVoteVerifier: {
+      async verify() {
+        walletVerificationCalls += 1;
+        return { kind: "chain", valid: true };
+      },
+    },
+  });
+  await repository.transaction((state) => {
+    state.posts[0].publicationStatus = "anchored";
+  });
+
+  await assert.rejects(
+    service.vote({
+      postId: post.id,
+      walletAddress: "0x999",
+      direction: "up",
+      intentId: "wrong-mode-vote",
+      signature: validWalletSignature,
+    }),
+    expectDomainCode("NOT_FOUND"),
+  );
+  assert.equal(walletVerificationCalls, 0);
+  assert.equal((await repository.read()).votes.length, 0);
+});
+
 test("claim challenges reject modified bindings, expiry, cancellation, and replay", async () => {
   let now = new Date("2026-07-25T12:00:00.000Z");
   const { service, post, report } = await publishedFixture({ now: () => now });

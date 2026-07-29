@@ -7,6 +7,7 @@ import type {
 
 const REPORT_PUBLISHED_SELECTOR = num.toHex(hash.starknetKeccak("ReportPublished"));
 const ACCEPTED_FINALITY = new Set(["ACCEPTED_ON_L2", "ACCEPTED_ON_L1"]);
+const STARK_FIELD_PRIME = (1n << 251n) + 17n * (1n << 192n) + 1n;
 
 export interface PublicationReceiptSource {
   getTransactionReceipt(transactionHash: string): Promise<unknown>;
@@ -25,6 +26,13 @@ function normalizedFelt(value: unknown): string | null {
   } catch {
     return null;
   }
+}
+
+function normalizedTransactionHash(value: unknown): string | null {
+  const normalized = normalizedFelt(value);
+  if (!normalized) return null;
+  const numeric = num.toBigInt(normalized);
+  return numeric > 0n && numeric < STARK_FIELD_PRIME ? normalized : null;
 }
 
 function status(value: unknown): string | undefined {
@@ -75,15 +83,16 @@ export class StarknetPublicationAnchorVerifier implements PublicationAnchorVerif
       return { status: "pending" as const, reason: "RECEIPT_NOT_AVAILABLE" };
     }
 
-    const requestedHash = normalizedFelt(input.transactionHash);
-    for (const receiptHashValue of [receipt.transaction_hash, receipt.transactionHash]) {
-      if (receiptHashValue === undefined) continue;
-      const receiptHash = normalizedFelt(receiptHashValue);
-      if (!receiptHash || !requestedHash || receiptHash !== requestedHash) {
-        return failed(
-          "RECEIPT_TRANSACTION_MISMATCH",
-        );
-      }
+    const receiptHashValues = [receipt.transaction_hash, receipt.transactionHash]
+      .filter((value) => value !== undefined);
+    const requestedHash = normalizedTransactionHash(input.transactionHash);
+    const receiptHash = receiptHashValues.length === 1
+      ? normalizedTransactionHash(receiptHashValues[0])
+      : null;
+    if (!requestedHash || !receiptHash || receiptHash !== requestedHash) {
+      return failed(
+        "RECEIPT_TRANSACTION_MISMATCH",
+      );
     }
 
     const finality = status(receipt.finality_status ?? receipt.finalityStatus ?? receipt.status);

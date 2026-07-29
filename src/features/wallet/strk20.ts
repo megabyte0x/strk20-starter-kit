@@ -373,7 +373,7 @@ export async function submitReportPublication(
     reportId: string;
     releasedArtifactSha256: string;
     authorPublicKey: string;
-    onSubmitted?: (transactionHash: string) => void;
+    onSubmitted?: (transactionHash: string) => void | Promise<void>;
   },
   waiter?: PublicationWaiter,
 ): Promise<string> {
@@ -398,7 +398,6 @@ export async function submitReportPublication(
   try {
     const result = await input.account.strk20InvokeTransaction(actions);
     transactionHash = result.transaction_hash;
-    input.onSubmitted?.(transactionHash);
   } catch (error) {
     const classified = classifyWalletError(error);
     if (classified.code === "submission_failed") {
@@ -408,6 +407,17 @@ export async function submitReportPublication(
       );
     }
     throw classified;
+  }
+  try {
+    await input.onSubmitted?.(transactionHash);
+  } catch (error) {
+    throw new Strk20ActionError(
+      "confirmation_delayed",
+      error instanceof Error
+        ? error.message
+        : "The publication was submitted, but browser recovery could not be updated.",
+      transactionHash,
+    );
   }
 
   try {

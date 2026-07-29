@@ -4,15 +4,16 @@ import {
   starkMessageHash,
 } from "./canonical";
 import { verifyStarkSignature } from "./signatures";
+import { isReleasedReportArtifactStructure } from "./released-report-structure";
 import type {
-  PublicEvidence,
-  PublicReportPackage,
   PublicVoteRecord,
   ReleasedReportArtifact,
   SignalBatch,
   SignedSignalBatchArtifact,
   StarkSignature,
 } from "./types";
+
+export { isReleasedReportArtifactStructure } from "./released-report-structure";
 
 export type SignatureVerifier = (
   publicKey: string,
@@ -32,20 +33,6 @@ const CANONICAL_HEX = /^0x[0-9a-f]+$/;
 const CANONICAL_SHA256 = /^0x[0-9a-f]{64}$/;
 const WALLET_ADDRESS = /^0x[0-9a-f]+$/;
 
-const RELEASED_REPORT_FIELDS = [
-  "version",
-  "postId",
-  "reportId",
-  "organizationId",
-  "reportHash",
-  "authorPublicKey",
-  "releaseSignature",
-  "publishedAt",
-  "confirmationKind",
-  "publicPackage",
-] as const;
-const PUBLIC_PACKAGE_FIELDS = ["title", "summary", "body", "evidence"] as const;
-const EVIDENCE_FIELDS = ["label", "url", "content"] as const;
 const SIGNATURE_FIELDS = ["r", "s"] as const;
 const SIGNED_BATCH_FIELDS = ["version", "batch", "attestation"] as const;
 const BATCH_FIELDS = [
@@ -104,14 +91,6 @@ function objectWithAllowedFields(
   );
 }
 
-function boundedString(
-  value: unknown,
-  minimum: number,
-  maximum: number,
-): value is string {
-  return typeof value === "string" && value.length >= minimum && value.length <= maximum;
-}
-
 function validArtifactId(value: unknown): value is string {
   return typeof value === "string" && ARTIFACT_ID.test(value);
 }
@@ -135,48 +114,6 @@ function starkSignature(value: unknown): value is StarkSignature {
     exactObject(value, SIGNATURE_FIELDS) &&
     canonicalFelt(value.r) &&
     canonicalFelt(value.s)
-  );
-}
-
-function publicEvidence(value: unknown): value is PublicEvidence {
-  if (!objectWithAllowedFields(value, EVIDENCE_FIELDS, ["label"])) return false;
-  const hasUrl = Object.hasOwn(value, "url");
-  const hasContent = Object.hasOwn(value, "content");
-  return (
-    boundedString(value.label, 1, 180) &&
-    (!hasUrl || boundedString(value.url, 1, 2_048)) &&
-    (!hasContent || boundedString(value.content, 1, 100_000)) &&
-    (hasUrl || hasContent)
-  );
-}
-
-function publicReportPackage(value: unknown): value is PublicReportPackage {
-  return (
-    exactObject(value, PUBLIC_PACKAGE_FIELDS) &&
-    boundedString(value.title, 1, 180) &&
-    boundedString(value.summary, 1, 2_000) &&
-    boundedString(value.body, 1, 250_000) &&
-    Array.isArray(value.evidence) &&
-    value.evidence.length <= 50 &&
-    value.evidence.every(publicEvidence)
-  );
-}
-
-export function isReleasedReportArtifactStructure(
-  value: unknown,
-): value is ReleasedReportArtifact {
-  return (
-    exactObject(value, RELEASED_REPORT_FIELDS) &&
-    value.version === "canary-released-report-v1" &&
-    validArtifactId(value.postId) &&
-    validArtifactId(value.reportId) &&
-    validArtifactId(value.organizationId) &&
-    canonicalFelt(value.reportHash) &&
-    canonicalHex(value.authorPublicKey) &&
-    starkSignature(value.releaseSignature) &&
-    validCanonicalTimestamp(value.publishedAt) &&
-    (value.confirmationKind === "chain" || value.confirmationKind === "demo") &&
-    publicReportPackage(value.publicPackage)
   );
 }
 

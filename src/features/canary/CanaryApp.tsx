@@ -71,6 +71,14 @@ import {
 import styles from "./canary.module.css";
 import { storeDemoReleasedArtifact } from "./demo-artifact-store";
 import {
+  clearPublicationRetry,
+  persistPublicationRetry,
+  recordPublicationSubmission,
+  resumeSubmittedPublicationRecoveries,
+  restorePublicationRetry,
+  type PublicationRecoveryBinding,
+} from "./publication-recovery";
+import {
   VerificationProvenance,
   VoteSigningDisclosure,
   voteAcceptedMessage,
@@ -340,15 +348,52 @@ export default function CanaryApp() {
             setSelectedOrganizationId(demoOrganization.id);
             setMode("demo");
             setBootMessage("Local demo mode is active; no simulated chain action is presented as real.");
-          } else if (response.organizations?.length) {
-            setOrganizations(response.organizations);
-            setSelectedOrganizationId(response.organizations[0].id);
-            setMode("service");
           } else {
-            setOrganizations([demoOrganization]);
-            setSelectedOrganizationId(demoOrganization.id);
-            setMode("demo");
-            setBootMessage("The service returned no active inboxes. Local demo mode is active.");
+            let recoveryMessage = "";
+            try {
+              const recovered = await resumeSubmittedPublicationRecoveries(
+                window.localStorage,
+                (reportId, payload) => canaryApi.publishReport(reportId, payload),
+              );
+              if (!active) return;
+              const recoveredPosts = recovered
+                .filter((post) => post.publicationStatus === "anchored")
+                .map((post) => ({
+                  ...post,
+                  token: response.organizations.find(
+                    (organization) => organization.id === post.organizationId,
+                  )?.supportedToken ?? post.token,
+                }));
+              if (recoveredPosts.length) {
+                setPosts((current) => [
+                  ...recoveredPosts,
+                  ...current.filter((post) =>
+                    !recoveredPosts.some((recoveredPost) => recoveredPost.id === post.id)),
+                ]);
+                recoveryMessage = "Recovered the exact submitted publication without another wallet request.";
+              } else if (recovered.length) {
+                recoveryMessage = "A submitted publication was rechecked and remains pending or failed closed.";
+              }
+            } catch (error) {
+              recoveryMessage = error instanceof Error
+                ? `Publication recovery requires attention: ${error.message}`
+                : "Publication recovery failed closed.";
+            }
+            if (!active) return;
+            if (response.organizations?.length) {
+              setOrganizations(response.organizations);
+              setSelectedOrganizationId(response.organizations[0].id);
+              setMode("service");
+              if (recoveryMessage) setBootMessage(recoveryMessage);
+            } else {
+              setOrganizations([demoOrganization]);
+              setSelectedOrganizationId(demoOrganization.id);
+              setMode("demo");
+              setBootMessage([
+                recoveryMessage,
+                "The service returned no active inboxes. Local demo mode is active.",
+              ].filter(Boolean).join(" "));
+            }
           }
         } catch {
           if (!active) return;
@@ -604,13 +649,23 @@ export default function CanaryApp() {
       return;
     }
     try {
+      const recoveryBinding: PublicationRecoveryBinding = {
+        reportId: storedReport.id,
+        organizationId: storedReport.organizationId,
+        reportHash: storedReport.reportHash,
+        authorPublicKey: storedReport.authorPublicKey,
+        confirmationKind: mode === "demo" ? "demo" : "chain",
+      };
       const publicPackage = {
         title: reportHeadline(reportBody),
         summary: reportBody.slice(0, 320),
         body: reportBody,
         evidence: evidence.map((item) => ({ label: item.name, content: JSON.stringify(item) })),
       };
-      let retry = publicationRetry;
+      let retry = publicationRetry ?? await restorePublicationRetry(
+        recoveryBinding,
+        window.localStorage,
+      );
       if (!retry) {
         setFlow((current) => transition(current, { type: "start", message: "Signing the irreversible public release locally with the report authorship key…" }));
         const release = await signPublicRelease(receiptPayload, publicPackage);
@@ -623,6 +678,7 @@ export default function CanaryApp() {
           confirmationKind: mode === "demo" ? "demo" : "chain",
           publicPackage,
         });
+        await persistPublicationRetry(recoveryBinding, retry, window.localStorage);
         setPublicationRetry(retry);
       }
 
@@ -651,6 +707,19 @@ export default function CanaryApp() {
             reportId: candidate.artifact.reportId,
             releasedArtifactSha256: candidate.artifactSha256,
             authorPublicKey: candidate.artifact.authorPublicKey,
+            onSubmitted: async (transactionHash) => {
+              const submitted = await recordPublicationSubmission(
+                recoveryBinding,
+                candidate,
+                transactionHash,
+                window.localStorage,
+              );
+              setPublicationRetry(submitted);
+              setFlow((current) => transition(current, {
+                type: "start",
+                message: "Publication submitted and recovery saved; waiting for Starknet confirmation…",
+              }));
+            },
           });
         },
         publish: async (payload) => {
@@ -680,9 +749,19 @@ export default function CanaryApp() {
           };
         },
       });
-      setPublicationRetry(result.retry);
-      if (!result.ok) throw result.error;
+      if (!result.ok) {
+        await persistPublicationRetry(recoveryBinding, result.retry, window.localStorage);
+        setPublicationRetry(result.retry);
+        throw result.error;
+      }
       const post = result.value;
+      if (post.publicationStatus === "anchored" || post.publicationStatus === "demo") {
+        clearPublicationRetry(storedReport.id, window.localStorage);
+        setPublicationRetry(null);
+      } else {
+        await persistPublicationRetry(recoveryBinding, result.retry, window.localStorage);
+        setPublicationRetry(result.retry);
+      }
       if (post.publicationStatus === "pending") {
         setFlow((current) => transition(current, {
           type: "succeed",

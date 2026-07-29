@@ -74,13 +74,41 @@ test("a bare or mismatched transaction hash is not publication proof", async () 
   assert.equal(camelCaseMismatch.reason, "RECEIPT_TRANSACTION_MISMATCH");
 });
 
+test("receipt proof requires exactly one valid matching transaction hash alias", async () => {
+  const camelOnly = await verify(acceptedReceipt([event()], {
+    transaction_hash: undefined,
+    transactionHash: "0x0abc",
+  }));
+  assert.deepEqual(camelOnly, { status: "accepted" });
+
+  for (const receipt of [
+    acceptedReceipt([event()], { transaction_hash: undefined }),
+    acceptedReceipt([event()], { transactionHash: "0x0abc" }),
+    acceptedReceipt([event()], { transactionHash: "0xdef" }),
+    acceptedReceipt([event()], { transaction_hash: "not-a-felt" }),
+    acceptedReceipt([event()], { transaction_hash: undefined, transactionHash: "not-a-felt" }),
+  ]) {
+    assert.deepEqual(await verify(receipt), {
+      status: "failed",
+      reason: "RECEIPT_TRANSACTION_MISMATCH",
+    });
+  }
+
+  for (const transactionHash of ["not-a-felt", "0x0", `0x${"f".repeat(64)}`]) {
+    assert.deepEqual(await verify(acceptedReceipt(), { ...INPUT, transactionHash }), {
+      status: "failed",
+      reason: "RECEIPT_TRANSACTION_MISMATCH",
+    });
+  }
+});
+
 test("pending, reverted, and rejected receipt outcomes are classified without throwing", async () => {
-  const pending = await verify({ finality_status: "RECEIVED", events: [] });
+  const pending = await verify({ transaction_hash: "0xabc", finality_status: "RECEIVED", events: [] });
   assert.equal(pending.status, "pending");
 
   for (const receipt of [
     acceptedReceipt([], { execution_status: "REVERTED", revert_reason: "bad invoke" }),
-    { finality_status: "REJECTED", execution_status: "REJECTED", events: [] },
+    { transaction_hash: "0xabc", finality_status: "REJECTED", execution_status: "REJECTED", events: [] },
   ]) {
     const result = await verify(receipt);
     assert.equal(result.status, "failed");

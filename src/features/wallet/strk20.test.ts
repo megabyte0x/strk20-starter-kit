@@ -139,6 +139,48 @@ test("publication wallet helper submits one descriptor and returns only after ac
   assert.equal(waitCalls, 1);
 });
 
+test("publication wallet helper durably records the submitted hash before waiting for acceptance", async () => {
+  let releasePersistence!: () => void;
+  const persistenceGate = new Promise<void>((resolve) => {
+    releasePersistence = resolve;
+  });
+  let persistenceStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    persistenceStarted = resolve;
+  });
+  let waitCalls = 0;
+  const pending = submitReportPublication({
+    account: {
+      strk20InvokeTransaction: async () => ({ transaction_hash: "0xabc" }),
+    } as never,
+    specs: ["0.10"],
+    chain: snConstants.StarknetChainId.SN_SEPOLIA,
+    token: "0x1",
+    amount: "0x2",
+    recipient: "0x3",
+    helper: "0x4",
+    reportId: "report-1",
+    releasedArtifactSha256: `0x${"11".repeat(32)}`,
+    authorPublicKey: "0x7",
+    onSubmitted: async (transactionHash) => {
+      assert.equal(transactionHash, "0xabc");
+      persistenceStarted();
+      await persistenceGate;
+    },
+  }, {
+    waitForTransaction: async () => {
+      waitCalls += 1;
+      return { execution_status: "SUCCEEDED" };
+    },
+  });
+
+  await started;
+  assert.equal(waitCalls, 0);
+  releasePersistence();
+  assert.equal(await pending, "0xabc");
+  assert.equal(waitCalls, 1);
+});
+
 test("publication wallet helper classifies a no-hash transport failure as ambiguous", async () => {
   await assert.rejects(
     submitReportPublication({
