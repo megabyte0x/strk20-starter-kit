@@ -476,6 +476,68 @@ test("atomically stages and reuses the exact signed artifact", async () => {
   assert.equal(await store.load(null), null);
 });
 
+test("stage rejects a validly signed report frontier below the finalized frontier", async () => {
+  const directory = await makeDirectory();
+  const previous = previousArtifact();
+  const store = new FileSignalBatchStageStore(
+    directory,
+    "0xabc",
+    deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY),
+  );
+  const rewind = signSignalBatch({
+    sequence: previous.batch.sequence + 1,
+    reportCount: 0,
+    previousBatchSha256: sha256Hex(previous),
+    generatedAt: GENERATED_AT,
+    votes: [],
+    tipAggregates: [],
+  }, OPERATOR_PRIVATE_KEY);
+
+  await assert.rejects(
+    store.stage(rewind, cidV1FromSha256Hex(sha256Hex(rewind)), previous),
+    /staged signal batch report frontier rewinds latest finalized artifact/i,
+  );
+});
+
+test("load rejects a persisted validly signed report frontier rewind", async () => {
+  const directory = await makeDirectory();
+  const previous = previousArtifact();
+  const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);
+  const store = new FileSignalBatchStageStore(directory, "0xabc", operatorPublicKey);
+  const valid = signSignalBatch({
+    sequence: previous.batch.sequence + 1,
+    reportCount: previous.batch.reportCount,
+    previousBatchSha256: sha256Hex(previous),
+    generatedAt: GENERATED_AT,
+    votes: [],
+    tipAggregates: [
+      { postId: "post-a", tipBoost: 0, walletTipPoints: [], tipsOpen: true },
+    ],
+  }, OPERATOR_PRIVATE_KEY);
+  await store.stage(valid, cidV1FromSha256Hex(sha256Hex(valid)), previous);
+
+  const rewind = signSignalBatch({
+    ...valid.batch,
+    reportCount: 0,
+    votes: [],
+    tipAggregates: [],
+  }, OPERATOR_PRIVATE_KEY);
+  const rewindDigest = sha256Hex(rewind);
+  await writeFile(stagedPath(directory, rewind.batch.sequence), canonicalJson({
+    version: "canary-staged-signal-batch-v1",
+    helperAddress: "0xabc",
+    operatorAttestationPublicKey: operatorPublicKey,
+    artifact: rewind,
+    artifactSha256: rewindDigest,
+    artifactCid: cidV1FromSha256Hex(rewindDigest),
+  }));
+
+  await assert.rejects(
+    store.load(previous),
+    /staged signal batch report frontier rewinds latest finalized artifact/i,
+  );
+});
+
 test("rejects staged mutation, corruption, and finalized-link mismatch", async () => {
   const directory = await makeDirectory();
   const operatorPublicKey = deriveOperatorAttestationPublicKey(OPERATOR_PRIVATE_KEY);

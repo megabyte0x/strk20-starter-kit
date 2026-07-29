@@ -169,8 +169,11 @@ The implemented structural constraints are:
   1–250,000, and at most 50 evidence entries. Evidence labels have length
   1–180; optional URL and content lengths are 1–2,048 and 1–100,000
   respectively; at least one of URL or content is present.
-- `sequence` is a nonnegative safe integer. A non-null
-  `previousBatchSha256` is lowercase `0x` plus 64 hexadecimal digits.
+- `sequence` and `reportCount` are nonnegative safe integers. The supported
+  artifact, rebuilder, and operator range is therefore at most
+  `Number.MAX_SAFE_INTEGER`, even though the corresponding on-chain fields are
+  u64. A non-null `previousBatchSha256` is lowercase `0x` plus 64 hexadecimal
+  digits.
 - `tipBoost` is finite and nonnegative. Every `walletTipPoints` entry is an
   integer from 0 through 5. Tip rows are unique by `postId`.
 
@@ -219,9 +222,12 @@ BatchAnchored
   ]
 ```
 
-Report sequence and batch report count are u64; the report sequence is the
-immutable zero-based index assigned by the helper. Report digest limbs are u128.
-Batch sequence is u64, and all four batch digest limbs are u128. Reconstruct each SHA-256 with the padded big-endian rule above.
+Report sequence and batch report count are encoded as u64 on chain; the report
+sequence is the immutable zero-based index assigned by the helper. The reference
+artifact, rebuilder, and operator reject either value above
+`Number.MAX_SAFE_INTEGER`. Report digest limbs are u128. Batch sequence is u64,
+and all four batch digest limbs are u128. Reconstruct each SHA-256 with the
+padded big-endian rule above.
 Reject malformed pages, events from another emitter, wrong selectors, extra or
 missing fields, out-of-range values, duplicate batch sequences, sequence gaps,
 or noncanonical batch event numbers.

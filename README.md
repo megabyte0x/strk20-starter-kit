@@ -76,6 +76,8 @@ Request handlers never load either operator private key. Verifiers and strangers
 
 There is no recorded deployment of this publication helper. `cairo/address.md` is an older unlabeled/mainnet echo-helper record and supplies neither publication-helper network evidence nor constructor evidence. Operators must provide a verified helper address; do not reuse or promote the address in that file.
 
+The report-frontier protocol intentionally rejects legacy helper, event, and artifact shapes. Before switching to it, use a new verified helper with a fresh `CANARY_DATA_DIR`, or perform a separately verified migration. Do not reuse real anchored rows without `anchorReportSequence`, staged artifacts without `reportCount`, or finalized batches from the legacy shape. Canary performs no automatic reset or backfill, and there is no verified old publication-helper deployment to migrate implicitly.
+
 ### Operator batch runbook
 
 1. Set the real-mode RPC/helper variables and all four operator-command variables listed above; configure `CANARY_IPFS_API_URL` only when a reachable Kubo API should receive public artifacts.

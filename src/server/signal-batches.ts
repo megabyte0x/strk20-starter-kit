@@ -563,7 +563,10 @@ export class FileSignalBatchStageStore {
     } catch (error) {
       if (
         error instanceof Error &&
-        error.message === "Staged signal batch does not follow latest finalized artifact"
+        (
+          error.message === "Staged signal batch does not follow latest finalized artifact" ||
+          error.message === "Staged signal batch report frontier rewinds latest finalized artifact"
+        )
       ) {
         throw error;
       }
@@ -584,6 +587,12 @@ export class FileSignalBatchStageStore {
       artifact.batch.previousBatchSha256 !== expectedPrevious
     ) {
       throw new Error("Staged signal batch does not follow latest finalized artifact");
+    }
+    if (
+      previousFinalizedArtifact !== null &&
+      artifact.batch.reportCount < previousFinalizedArtifact.batch.reportCount
+    ) {
+      throw new Error("Staged signal batch report frontier rewinds latest finalized artifact");
     }
   }
 }
